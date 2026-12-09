@@ -20,3 +20,6 @@ from .sp500 import (
 from .yahoo import (
     YahooDownloader,
 )
+from .fxmacrodata import (
+    FXMacroDataLoader,
+)
