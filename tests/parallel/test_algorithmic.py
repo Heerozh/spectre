@@ -466,6 +466,28 @@ def test_rankdata_inf_next_to_nan(device, row, ascending, method, expected):
     assert_array_equal(to_np(result)[0], expected)
 
 
+@pytest.mark.parametrize("width", [100, 300])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_nan_with_a_sign_is_sorted_last(device, dtype, width):
+    """Like 0 / 0. `torch.sort` puts it first on CUDA if there are more than 128 values."""
+    rng = np.random.default_rng(0)
+    x = torch.tensor(rng.standard_normal((5, width)), dtype=dtype, device=device)
+    missing = torch.tensor(rng.random((5, width)) < 0.2, device=device)
+    x[missing] = nan
+    signed = torch.where(missing, torch.copysign(x, -torch.ones_like(x)), x)
+    assert torch.signbit(signed[missing]).all()
+
+    valid = pd.DataFrame(to_np(x))
+    for ascending in (True, False):
+        for method, pd_method in (("average", "average"), ("dense", "dense"), ("ordinal", "first")):
+            rank = parallel.rankdata(signed, ascending=ascending, method=method)
+            expected = valid.rank(axis=1, ascending=ascending, method=pd_method)
+            assert_array_equal(to_np(rank), expected)
+    share = parallel.rankdata(signed, normalize=True)
+    assert_allclose(to_np(share), valid.rank(axis=1, pct=True), rtol=1e-6)
+    assert_array_equal(to_np(parallel.quantile(signed, 5)), to_np(parallel.quantile(x.cpu(), 5)))
+
+
 @pytest.mark.parametrize("ascending", [True, False])
 @pytest.mark.parametrize("method", ["average", "dense", "ordinal"])
 def test_rankdata_bool(device, method, ascending):

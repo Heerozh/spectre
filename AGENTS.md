@@ -188,6 +188,8 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   so it doesn't depend on `start`.
 - **`Rolling.agg` splits time into chunks** to limit memory. Its callback gets
   `[asset, chunk, win]`, must return `[asset, chunk]`, and cannot assume it sees every bar.
+- **Sort with `sort_nan_last`.** CUDA puts a NaN with a sign before all numbers if there are more
+  than 128 values, and 0 / 0 has a sign in float64. A test with a few assets doesn't show it.
 - **Filters are not masks.** `engine.set_filter` only drops output rows after everything is
   computed, so `close.rank()` still ranks all assets. Pass `mask=` to NaN-fill inputs instead. The
   string mask `'universe'` resolves to the engine's filter. `StaticAssets` is the exception: it

@@ -30,7 +30,7 @@ from ..parallel import (
     rankdata,
     rescale,
 )
-from ..parallel.algorithmic import nanprod
+from ..parallel.algorithmic import nanprod, sort_nan_last
 from ..plotting import plot_factor_diagram
 
 if TYPE_CHECKING:
@@ -1357,7 +1357,7 @@ class MADClampFactor(CrossSectionFactor):
             center, kth = center[0], kth[0]
             diff = (data - center).abs()
             # sort mad
-            sorted_data, _ = diff.sort(dim=1)
+            sorted_data, _ = sort_nan_last(diff)
             mad1 = sorted_data.gather(1, kth[0])
             mad2 = sorted_data.gather(1, kth[1])
             mad = (mad1 + mad2) / 2

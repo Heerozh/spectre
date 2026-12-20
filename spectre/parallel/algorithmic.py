@@ -261,6 +261,14 @@ def pad_2d(data: torch.Tensor, including_inf=False, including_nan=True) -> torch
     return torch.gather(data, 1, idx)
 
 
+def sort_nan_last(data: torch.Tensor, dim=1, stable=False):
+    """
+    `torch.sort`, with every NaN after the numbers. CUDA sorts a NaN with a sign before them if
+    there are more than 128 values, and 0 / 0 has one in float64, so a rank would count it.
+    """
+    return torch.sort(data.nan_to_num(np.nan, np.inf, -np.inf), dim=dim, stable=stable)
+
+
 def rankdata(data: torch.Tensor, dim=1, ascending=True, method="average", normalize=False):
     nans = torch.isnan(data)
     # Ascending sort of the negated data keeps NaNs last. A descending sort puts them first, and
@@ -272,7 +280,7 @@ def rankdata(data: torch.Tensor, dim=1, ascending=True, method="average", normal
     else:
         keys = -data
     # ordinal gives ties ranks in the order they appear, torch.sort only keeps it with stable=True
-    arr, sorter = torch.sort(keys, dim=dim, stable=method == "ordinal")
+    arr, sorter = sort_nan_last(keys, dim, stable=method == "ordinal")
     rank, inv = torch.sort(sorter.to(torch.int32), dim=dim)
     del sorter
 
@@ -363,7 +371,7 @@ def quantile(data, bins, dim=1):
     if data.shape[dim] == 1:  # if only one asset in universe
         return data.new_full(data.shape, 0, dtype=Global.float_type).masked_fill_(mask, np.nan)
 
-    x, _ = torch.sort(data, dim=dim)
+    x, _ = sort_nan_last(data, dim)
     # get non-nan size of each row
     act_size = data.shape[dim] - mask.sum(dim=dim)
     # get each bin's cut indices of each row by non-nan size, in integers, because a float q
