@@ -205,6 +205,9 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   the loader on every run, `DatetimeDataFactor` is a per-attribute singleton, and class-level
   `inputs` such as `MarketReturn`'s `Returns()` are shared by all instances. Overrides of
   `pre_compute_` or `clean_up_` must call `super()`.
+- **Streams don't wait for the main one.** With `enable_stream` each factor runs on its own stream,
+  and waits for the streams of its inputs only. Call `engine.finish_stream_()` after computing
+  anything else that factors read, like a column.
 - **Tensors must be float or bool.** `ParallelGroupBy.split` raises on integers. The engine's
   default float type is `Global.float_type` in `spectre/config.py`.
 

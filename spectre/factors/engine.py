@@ -157,6 +157,14 @@ class FactorEngine:
         else:
             raise ValueError("Invalid data type, should be tensor or series.")
 
+    def finish_stream_(self) -> None:
+        """
+        Waits for the current stream. The streams of the factors only wait for each other, so this
+        has to follow anything else that they read.
+        """
+        if self._enable_stream and self._device.type == "cuda":
+            torch.cuda.current_stream().synchronize()
+
     def get_group_padding_mask(self, group: str) -> torch.Tensor:
         if isinstance(group, torch.Tensor):
             g = ParallelGroupBy(group)
@@ -187,9 +195,7 @@ class FactorEngine:
             rows = torch.zeros(len(dates), dtype=torch.bool, device=self._device)
             rows[: dates.searchsorted(self._first_complete_date + look_back)] = True
             self._incomplete_rows[key] = self._groups[group].split(rows)
-            if self._enable_stream and self._device.type == "cuda":
-                # the other streams will read it without waiting for this one
-                torch.cuda.current_stream().synchronize()
+            self.finish_stream_()
         return self._incomplete_rows[key]
 
     # private:
@@ -555,6 +561,7 @@ class FactorEngine:
             for f in factors.values():
                 # print(_)
                 f.pre_compute_(self, start, end)
+            self.finish_stream_()
 
             # schedule possible gpu work first
             results = {col: self._compute_and_revert(fct, col) for col, fct in factors.items()}

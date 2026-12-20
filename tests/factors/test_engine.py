@@ -2014,3 +2014,28 @@ def test_settings_invalidate_cache(engine):
     # MSFT gets a row on 2019-01-10
     engine.align_by_time = True
     assert len(engine.run(ref.START, ref.END)) == len(utc) + 1
+
+
+@pytest.mark.cuda
+def test_streams_wait_for_the_data(dirty_loader, monkeypatch):
+    """The main stream prepares it, and can have a lot to do before that."""
+    work = torch.rand(4000, 4000, device="cuda")
+    torch.cuda.Stream()  # the first one takes longer than the work, it creates all of them
+    pre_compute = factors.ColumnDataFactor.pre_compute_
+
+    def pre_compute_later(self, *args):
+        for _ in range(4):
+            work @ work
+        pre_compute(self, *args)
+
+    monkeypatch.setattr(factors.ColumnDataFactor, "pre_compute_", pre_compute_later)
+    results = []
+    for enable_stream in (False, True):
+        # or the memory still has the data of the last run, and a read that is too early finds it
+        del [torch.full((1024,), np.nan, device="cuda") for _ in range(1000)][:]
+        engine = factors.FactorEngine(dirty_loader)
+        engine.to_cuda(enable_stream=enable_stream)
+        engine.set_filter(close.top(5))
+        engine.add([factors.MA(5), close.rank(mask="universe")], ["ma", "rank"])
+        results.append(engine.run(DIRTY_DATES[10], DIRTY_DATES[-1]))
+    pd.testing.assert_frame_equal(*results)
