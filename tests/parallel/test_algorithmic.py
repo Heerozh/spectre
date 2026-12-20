@@ -39,6 +39,23 @@ def test_groupby_split_and_revert():
     assert_array_equal(groupby.revert(groups).tolist(), x.tolist())
 
 
+def test_groupby_leaves_out_negative_keys(device):
+    keys = torch.tensor([1, -1, 0, 1, -1], device=device)
+    data = torch.tensor([10.0, 20, 30, 40, 50], device=device)
+    groupby = parallel.ParallelGroupBy(keys)
+    grid = groupby.split(data)
+    # the last group is only padding
+    assert_array_equal(grid.cpu(), [[30, nan], [10, 40], [nan, nan]])
+    assert_array_equal(groupby.padding_mask.cpu(), [[False, True], [False, False], [True, True]])
+    assert_array_equal(groupby.revert(grid).cpu(), [10, nan, 30, 40, nan])
+    assert_array_equal(groupby.revert(grid.nan_to_num(7)).cpu(), [10, nan, 30, 40, nan])
+    assert_array_equal(groupby.revert(grid.isnan()).cpu(), [False] * 5)
+    rows = torch.tensor([3, 4, 2], device=device)
+    assert_array_equal(groupby.revert(grid, cells=groupby.cells(rows)).cpu(), [40, nan, 30])
+    none = parallel.ParallelGroupBy(torch.full((3,), -1, device=device))
+    assert torch.isnan(none.revert(none.split(data[:3]))).all()
+
+
 def test_groupby_bool_padding_is_false():
     keys = torch.tensor([0, 0, 1])
     groups = parallel.ParallelGroupBy(keys).split(torch.tensor([True, True, True]))

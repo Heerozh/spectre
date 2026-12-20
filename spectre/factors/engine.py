@@ -97,14 +97,13 @@ class FactorEngine:
         return self._column_cache[key]
 
     def _column_to_group_codes(self, column: str) -> np.ndarray:
-        """Integer codes of a column of any type, in the order of its values."""
+        """Integer codes of a column of any type, in the order of its values, -1 if missing."""
         series = self._dataframe[column]
         if self._added_rows is not None and column != self._loader.time_category:
             # A row added by align_by_time has no value here, but it has an asset. Not its own
             # group: a factor can fill the row, and it would be read against unrelated assets.
             by_asset = series.groupby(level=1, observed=True)
             series = series.where(~self._added_rows, by_asset.ffill().fillna(by_asset.bfill()))
-        assert not series.isna().any(), column
         if column == self._loader.time_category:
             # already ids, and every run comes here
             codes = series.to_numpy().astype(np.int64)
@@ -122,11 +121,15 @@ class FactorEngine:
         if as_group_name in self._groups:
             return
 
-        cols = group_column.split(",")
+        cols = [col for col in group_column.split(",") if col]
+        dates = {"date", self._loader.time_category}
+        codes = {col: self._column_to_group_codes(col) for col in cols if col not in dates}
+        # a row without a value in one of the columns is in no group, like in pandas
+        ungrouped = np.zeros(len(self._dataframe), dtype=bool)
+        for values in codes.values():
+            ungrouped |= values < 0
 
-        if len(self._dataframe.index.levels[1]) == 1 and (
-            cols[0] == "date" or cols[0] == self._loader.time_category
-        ):
+        if len(self._dataframe.index.levels[1]) == 1 and cols[0] in dates and not ungrouped.any():
             col = self._loader.time_category
             series = self._dataframe[col]
             self._groups[as_group_name] = DummyParallelGroupBy(series.shape, self._device)
@@ -134,17 +137,18 @@ class FactorEngine:
 
         keys = None
         for col in cols:
-            if col:
-                if col == "date":
-                    col = self._loader.time_category
-                codes = self._column_to_group_codes(col)
-                if keys is None:
-                    keys = codes
-                else:
-                    keys = keys * (codes.max() + 1) + codes
-                    # there can't be more groups than rows, so this keeps the keys in int32
-                    if keys.max() >= len(keys):
-                        keys = pd.factorize(keys, sort=True)[0]
+            if col in dates:
+                values = self._column_to_group_codes(self._loader.time_category)
+            else:
+                values = codes[col]
+            if keys is None:
+                keys = values
+            else:
+                keys = keys * (values.max() + 1) + values
+                # there can't be more groups than rows, so this keeps the keys in int32
+                if keys.max() >= len(keys):
+                    keys = pd.factorize(keys, sort=True)[0]
+        keys = np.where(ungrouped, -1, keys)
         keys = torch.tensor(keys, device=self._device, dtype=torch.int32)
         self._groups[as_group_name] = ParallelGroupBy(keys)
 

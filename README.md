@@ -327,7 +327,8 @@ RollingLow = MIN(win=5, inputs=[OHLCV.close])
 ```python
 # Standardization
 new_factor = factor.rank(mask=filter)
-# demean each date, or each group of each date if `groupby` is a column or a dict
+# demean each date, or each group of each date if `groupby` is a column or a dict. A row without a
+# value in that column is in no group, its result is NaN.
 new_factor = factor.demean(mask=filter, groupby: 'dict or column_name'=None)
 new_factor = factor.zscore(mask=filter)
 new_factor = factor.to_weight(mask=filter, demean=True)  # return a weight that sum(abs(weight)) = 1
