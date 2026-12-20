@@ -5,6 +5,7 @@
 @email: heeroz@gmail.com
 """
 
+import functools
 import itertools
 from collections.abc import Callable
 
@@ -476,8 +477,371 @@ def clamp_1d_(data, min_, max_):
     return data
 
 
+# ------------------------------------ windows in blocks ------------------------------------
+# Statistics of rolling windows that cost the same for every `win`. Time is cut into blocks of
+# `win` bars, so a window is two parts: the bars of the block it ends in, its head, and the last
+# bars of the block before, its tail. Sums that start again in every block, one forward and one
+# backward, give all heads and all tails.
+#
+# The difference of two running sums over all bars is less work, but it's not the sum of a window,
+# it keeps the rounding of every bar before. After a value of 1e9 the spread of a window of ones is
+# noise, and after an inf it's NaN for good. A ratio with a denominator near 0 has such values all
+# the time. Here a window is made of its own values only, the same as in `Rolling.agg`.
+#
+# The layout is [asset, place in the block, block]. The places of tails are reversed, and they have
+# no last block, because tail[:, :, i] belongs to the windows that end in block i + 1.
+#
+# All windows of a block share its sums, so they have to be in one scale. But a price changes its
+# scale with an event, and a window is in the scale of its last bar. So the blocks take the series
+# as it is, which is right for a window without an event inside. `_run_over_events` does the others.
+
+
+def _fold(x: torch.Tensor, win: int, fill: float | bool) -> torch.Tensor:
+    """[asset, bar] to blocks, the last one is filled up with `fill`."""
+    full, rest = divmod(x.shape[1], win)
+    blocks = x.new_empty((x.shape[0], win, full + (rest > 0)))
+    blocks[:, :, :full] = x[:, : full * win].unflatten(1, (full, win)).transpose(1, 2)
+    if rest:
+        blocks[:, :rest, -1] = x[:, -rest:]
+        blocks[:, rest:, -1] = fill
+    return blocks
+
+
+def _unfold(blocks: torch.Tensor, out: torch.Tensor) -> None:
+    """Blocks to the [asset, bar] of `out`."""
+    win = blocks.shape[1]
+    full, rest = divmod(out.shape[1], win)
+    out[:, : full * win].unflatten(1, (full, win)).copy_(blocks[:, :, :full].transpose(1, 2))
+    if rest:
+        out[:, -rest:] = blocks[:, :rest, -1]
+
+
+def _join(head: torch.Tensor, tail: torch.Tensor, join: Callable) -> None:
+    """
+    Both parts to the statistic of each window, in `head`. The first block has no tail, and on the
+    last place of a block the window is the whole block.
+    """
+    with_tail = head[:, :-1, 1:]
+    join(with_tail, tail, out=with_tail)
+
+
+def _sum_up(head: torch.Tensor, tail: torch.Tensor, inplace=False) -> tuple:
+    """The sums of the windows, and the ones of the tails. `inplace` overwrites the parts."""
+    if inplace:
+        total, behind = head.cumsum_(1), tail.cumsum_(1)
+    else:
+        total, behind = (part.cumsum(1, dtype=torch.float64) for part in (head, tail))
+    behind = behind[:, :-1].flip(1)
+    _join(total, behind, torch.add)
+    return total, behind
+
+
+def _parts(x: torch.Tensor, win: int) -> tuple:
+    """The heads and the tails of a series."""
+    blocks = _fold(x, win, np.nan)
+    return blocks, blocks[:, :, :-1].flip(1)
+
+
+def _find_late_blocks(missing: torch.Tensor, assets: int) -> list[tuple | None]:
+    """
+    Which blocks start with missing bars, and have a value after them, while the block before has
+    one too. The windows that end on those first bars are only a tail, none of the values after
+    them is in it. The other windows of the block start from one of those, see `_Deviations`.
+
+    :return: the numbers of the assets and of the blocks, for every chunk of `assets` on its own.
+        None for a chunk without one. Only a gap inside a series makes a block late, so most have
+        none, and all chunks are found at once, because the program waits for the GPU here.
+    """
+    empty = missing.all(1)
+    late = missing[:, 0, 1:] & ~empty[:, 1:] & ~empty[:, :-1]
+    asset, block = late.nonzero(as_tuple=True)
+    chunks = len(range(0, len(missing), assets))
+    if len(asset) == 0:
+        return [None] * chunks
+    sizes = torch.bincount(asset // assets, minlength=chunks).tolist()
+    pairs = zip((asset % assets).split(sizes), (block + 1).split(sizes))
+    return [pair if size > 0 else None for pair, size in zip(pairs, sizes)]
+
+
+class _Samples:
+    """
+    The valid bars of each window.
+
+    :param late: what `_find_late_blocks` returns
+    """
+
+    def __init__(self, missing: torch.Tensor, late: tuple | None):
+        self.missing, self.tail_missing = missing, missing[:, :, :-1].flip(1)
+        count = (~missing).cumsum(1, dtype=torch.int32)
+        tail_count = count[:, -1:, :-1] - count[:, :-1, :-1]
+        count[:, :-1, 1:] += tail_count
+        self.count = count
+
+        self.has_late = late is not None
+        if self.has_late:
+            asset, block = late
+            # indices of the late blocks: all windows, the windows with a tail, and those tails
+            self.late = asset, slice(None), block
+            self.late_tailed = asset, slice(None, -1), block
+            self.late_tails = asset, slice(None), block - 1
+            self.late_tail_count = tail_count[self.late_tails]
+
+    def moment_to_variance(self, moment: torch.Tensor, ddof: int, min_count: int) -> torch.Tensor:
+        """Divides what `_co_moment` returns, in place. NaN below `min_count` samples."""
+        counts = torch.arange(self.missing.shape[1] + 1, device=self.missing.device)
+        factor = (counts * (counts - ddof)).double().reciprocal_()
+        factor.masked_fill_(counts < max(ddof + 1, 2, min_count), np.nan)
+        return moment.mul_(factor.index_select(0, self.count.view(-1)).view(self.count.shape))
+
+
+class _Deviations:
+    """
+    A series measured from a value of each window, its `level`. From there the sums of equal values
+    are exactly 0, and the others stay as small as the spread, so they keep their digits. Windows
+    that end in one block share its first valid value, or the last one before it if it has none.
+    Only a late block has both: the windows that end before its first valid bar use the other one.
+
+    :param for_mean: Measure from 0 if the level fits in float32. The sum of such values is exact,
+        and divided by their count equal ones are themselves again. So all windows with the same sum
+        have the same mean, like the share of days with a gain, and a rank sees that they tie. From
+        two levels it would be rounded in two ways.
+    """
+
+    def __init__(self, parts: tuple, samples: _Samples, for_mean=False):
+        head, tail = parts
+        missing, tail_missing = samples.missing, samples.tail_missing
+        # the first place that isn't missing, 0 if all of them are
+        first = missing.to(torch.uint8).argmin(1, keepdim=True)
+        last = tail_missing.to(torch.uint8).argmin(1, keepdim=True)
+        level = head.gather(1, first).double()
+        before = tail.gather(1, last).double()
+        if for_mean:
+            for values in (level, before):
+                values.masked_fill_(values == values.float(), 0)
+        empty = missing.gather(1, first)[:, :, 1:]
+        level[:, :, 1:] = torch.where(empty, before, level[:, :, 1:])
+        # an inf can't be subtracted, and it is in all of the windows that would be measured from it
+        level.nan_to_num_(0, 0, 0)
+        tail_level = level[:, :, 1:]
+        if samples.has_late:
+            late_level = before[samples.late_tails].nan_to_num_(0, 0, 0)
+            tail_level = tail_level.clone()
+            tail_level[samples.late_tails] = late_level
+
+        self.head = (head - level).masked_fill_(missing, 0)
+        self.tail = (tail - tail_level).masked_fill_(tail_missing, 0)
+        self.total, behind = _sum_up(self.head, self.tail)
+        self._level, self._samples = level, samples
+        if samples.has_late:
+            # from the first valid bar on, a window is measured from that one, and its tail too
+            level = level[samples.late]
+            places = torch.arange(missing.shape[1], device=missing.device)
+            begun = places >= first[samples.late]
+            self._late_level = torch.where(begun, level, late_level)
+            self.late_shift = torch.where(begun, late_level - level, 0)[:, :-1]
+            self.late_behind = behind[samples.late_tails]
+            self.total[samples.late_tailed] += samples.late_tail_count * self.late_shift
+
+    def to_values(self, total: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """`level + total / weight`, a mean of the deviations as a mean of the series."""
+        ret = torch.addcdiv(self._level, total, weight)
+        if self._samples.has_late:
+            late = self._samples.late
+            ret[late] = torch.addcdiv(self._late_level, total[late], weight[late])
+        return ret
+
+
+def _co_moment(samples: _Samples, x: _Deviations, y: _Deviations) -> torch.Tensor:
+    """
+    The sum of (x - mean of x) * (y - mean of y) in each window, times the number of samples. Then
+    it needs no mean, and is exact for whole numbers, from whatever level they are measured. If both
+    are the same series, its deviations are overwritten.
+    """
+    if x is y:
+        total, _ = _sum_up(x.head.square_(), x.tail.square_(), inplace=True)
+    else:
+        total, _ = _sum_up(x.head * y.head, x.tail * y.tail, inplace=True)
+    if samples.has_late:
+        moved = x.late_shift * y.late_behind + y.late_shift * x.late_behind
+        moved += samples.late_tail_count * (x.late_shift * y.late_shift)
+        total[samples.late_tailed] += moved
+    return total.mul_(samples.count).addcmul_(x.total, y.total, value=-1)
+
+
+def _block_sum(samples, x, min_count=0):
+    head, tail = x
+    total, _ = _sum_up(
+        head.masked_fill_(samples.missing, 0), tail.masked_fill_(samples.tail_missing, 0)
+    )
+    return total.masked_fill_(samples.count < min_count, np.nan) if min_count > 0 else total
+
+
+def _block_extreme(samples, x, scan, join, worst, min_count=1):
+    """The highest value by `cummax`, `maximum` and -inf, or the lowest one."""
+    head, tail = x
+    extreme = scan(head.masked_fill_(samples.missing, worst), 1).values
+    behind = scan(tail.masked_fill_(samples.tail_missing, worst), 1).values
+    _join(extreme, behind[:, :-1].flip(1), join)
+    return extreme.masked_fill_(samples.count < min_count, np.nan)
+
+
+def _block_mean(samples, x):
+    deviations = _Deviations(x, samples, for_mean=True)
+    return deviations.to_values(deviations.total, samples.count)  # 0 / 0 without a value
+
+
+def _block_average(samples, x, weight):
+    deviations = _Deviations(x, samples)
+    head, tail = weight
+    head.masked_fill_(samples.missing, 0)
+    tail.masked_fill_(samples.tail_missing, 0)
+    weights, behind = _sum_up(head, tail)
+    total, _ = _sum_up(deviations.head.mul_(head), deviations.tail.mul_(tail), inplace=True)
+    if samples.has_late:
+        total[samples.late_tailed] += deviations.late_shift * behind[samples.late_tails]
+    return deviations.to_values(total, weights)
+
+
+def _block_var(samples, x, ddof=0, min_count=0):
+    deviations = _Deviations(x, samples)
+    moment = _co_moment(samples, deviations, deviations)
+    return samples.moment_to_variance(moment, ddof, min_count)
+
+
+def _block_zscore(samples, x):
+    deviations = _Deviations(x, samples)
+    # the last bar of a window is in its head
+    score = (deviations.head * samples.count).sub_(deviations.total)
+    score.masked_fill_(samples.missing, np.nan)
+    # equal values, and a single one, are 0 / 0
+    return score.div_(_co_moment(samples, deviations, deviations).sqrt_())
+
+
+def _block_cov(samples, x, y, ddof, min_count):
+    dx, dy = _Deviations(x, samples), _Deviations(y, samples)
+    moment = _co_moment(samples, dx, dy)
+    # the terms with an inf don't always cancel to NaN
+    moment.masked_fill_(~torch.isfinite(dx.total * dy.total), np.nan)
+    return samples.moment_to_variance(moment, ddof, min_count)
+
+
+def _block_corr(samples, x, y, min_count):
+    dx, dy = _Deviations(x, samples), _Deviations(y, samples)
+    moment = _co_moment(samples, dx, dy)
+    # Its square is the product of two ratios. Both are exactly 1 for a series with itself, but the
+    # roots of two variances leave noise around 1, and a window over that takes it for a series.
+    # Equal values, and a single pair, are 0 / 0.
+    square = moment / _co_moment(samples, dx, dx)
+    square.mul_(moment / _co_moment(samples, dy, dy))
+    corr = square.sqrt_().copysign_(moment)
+    return corr.masked_fill_(samples.count < min_count, np.nan) if min_count > 2 else corr
+
+
+def _run_in_blocks(statistic: Callable, series: list, win: int, out: torch.Tensor) -> None:
+    """`statistic` of all windows of the [asset, bar] series, without any adjustment."""
+    assets, bars = out.shape
+    # by the product like in the kernels, so a pair of inf and 0 is missing too
+    missing = _fold(torch.isnan(functools.reduce(torch.mul, series)), win, True)
+    step = max(Rolling._block_bars // bars, 1)
+    for start, late in zip(range(0, assets, step), _find_late_blocks(missing, step)):
+        rows = slice(start, start + step)
+        samples = _Samples(missing[rows], late)
+        _unfold(statistic(samples, *(_parts(x[rows], win) for x in series)), out[rows])
+
+
+def _find_events(scales: list[torch.Tensor]) -> tuple:
+    """The bars that have another multiplier than the one before, as their assets and bars."""
+    changed = functools.reduce(torch.logical_or, [m[:, 1:] != m[:, :-1] for m in scales])
+    asset, bar = changed.nonzero(as_tuple=True)
+    return asset, bar + 1
+
+
+def _run_over_events(
+    statistic: Callable, series: list, events: tuple, win: int, out: torch.Tensor
+) -> None:
+    """
+    `statistic` of the windows with an event inside, the others in `out` stay. Each event gets a
+    series of its own, of the bars around it in the scale of its bar. That is the scale of all
+    windows that end from there up to the next event.
+
+    :param series: pairs of a series and its multipliers, or None
+    """
+    bars = out.shape[1]
+    asset, bar = events
+    number = asset * bars + bar
+    following = torch.nn.functional.pad(number[1:], (0, 1), value=out.numel())
+    # how many windows have the event inside, and end before the next one and the end of the asset
+    windows = (torch.minimum(following, (asset + 1) * bars) - number).clamp_(max=win - 1)
+
+    places = torch.arange(1 - win, win - 1, device=out.device)
+    step = max(Rolling._block_bars // len(places), 1)
+    chunks = zip(*(t.split(step) for t in (asset, bar, windows)))
+    for asset, bar, windows in chunks:
+        around = bar[:, None] + places
+        outside = (around < 0) | (around >= bars)
+        index = asset[:, None], around.clamp_(0, bars - 1)
+        own_series = []
+        for x, scale in series:
+            x = x[index]
+            if scale is not None:
+                x = rescale(x, scale[index], scale[asset, bar][:, None])
+            own_series.append(x.masked_fill(outside, np.nan))
+        result = out.new_empty(around.shape)
+        _run_in_blocks(statistic, own_series, win, result)
+        event, window = (places[win - 1 :] < windows[:, None]).nonzero(as_tuple=True)
+        out[asset[event], bar[event] + window] = result[event, win - 1 + window]
+
+
+def _bars_in_gaps(missing: torch.Tensor, reach: int) -> tuple:
+    """
+    The last valid bar before each missing one, if it's at most `reach` bars away, and that missing
+    bar. Both are numbers into the flattened [asset, bar].
+    """
+    bars = missing.shape[1]
+    valid = ~missing
+    asset, bar = (valid[:, :-1] & missing[:, 1:]).nonzero(as_tuple=True)
+    next_asset, next_bar = (missing[:, :-1] & valid[:, 1:]).nonzero(as_tuple=True)
+    before = asset * bars + bar
+    after = next_asset * bars + next_bar + 1
+    # A gap ends at the next valid bar, or with the asset. A single valid bar between two gaps is
+    # in both lists, it ends the one before it.
+    end = torch.nn.functional.pad(after, (0, 1), value=missing.numel())
+    end = end[torch.searchsorted(after, before, right=True)]
+    end = torch.minimum(end, (asset + 1) * bars)
+    length = (end - before - 1).clamp_(max=reach)
+    source = before.repeat_interleave(length)
+    start = (length.cumsum(0) - length).repeat_interleave(length, output_size=len(source))
+    return source, source + 1 + torch.arange(len(source), device=missing.device) - start
+
+
+def _need_samples(result: torch.Tensor, data: torch.Tensor, min_count: int, dim=2) -> torch.Tensor:
+    """NaN where `data` has less than `min_count` valid values."""
+    if min_count <= 0:
+        return result
+    return result.masked_fill_((~torch.isnan(data)).sum(dim=dim) < min_count, np.nan)
+
+
+def _zscore_of_last(data: torch.Tensor) -> torch.Tensor:
+    # from the lowest value, so rounding doesn't give equal values a spread
+    samples = data - nanmin(data, dim=2).unsqueeze(-1)
+    std = nanstd(samples, dim=2)
+    std = std.masked_fill(std == 0, np.nan)
+    return (samples[:, :, -1] - nanmean(samples, dim=2)) / std
+
+
 class Rolling:
+    """
+    The last `win` bars of every bar of `x`, in the scale of that bar.
+
+    The named statistics cost about the same for every `win`, except `nanprod`. Only windows with an
+    event inside cost more, and there are few. `agg` runs any function on the windows, but it reads
+    all of them, so its time and memory grow with `win`.
+    """
+
     _split_multi = 1  # 0.5-1 recommended, you can tune this for kernel performance
+    # How many bars of all assets the named statistics work on at once. The largest of them is the
+    # correlation, it needs up to 150 bytes for each.
+    _block_bars = 2**22
 
     @classmethod
     def unfold(cls, x, win, fill=np.nan):
@@ -491,39 +855,58 @@ class Rolling:
             tensor.
         """
         # todo win should support negative value
-        self.values = self.unfold(x, win, fill)
         self.win = win
         self.device = x.device
+        self._x = x
+        self._multipliers = _adjustment
+        self._fill = fill
+        self._values = self._adjustments = self._adjustment_last = None
 
+    # The windows are unfolded on the first use, the named statistics do without them.
+
+    @property
+    def values(self) -> torch.Tensor:
+        """The values of the windows as they are, not adjusted, [asset, bar, win]."""
+        if self._values is None:
+            self._values = self.unfold(self._x, self.win, self._fill)
+            # one memory for both, so a write into the windows reaches the statistics too
+            self._x = self._values[:, :, -1]
+        return self._values
+
+    @property
+    def adjustments(self) -> torch.Tensor | None:
+        """The multipliers of the values, [asset, bar, win], or None."""
+        if self._adjustments is None and self._multipliers is not None:
+            self._adjustments = self.unfold(self._multipliers, self.win)
+            self._multipliers = self._adjustments[:, :, -1]
+        return self._adjustments
+
+    @property
+    def adjustment_last(self) -> torch.Tensor | None:
+        """The last valid multiplier of each window, [asset, bar, 1], or None."""
+        if self._adjustment_last is None and self._multipliers is not None:
+            last = Rolling(self._multipliers, self.win).last_nonnan()
+            self._adjustment_last = last[:, :, None]
+        return self._adjustment_last
+
+    @property
+    def split(self) -> list[tuple[int, int]]:
+        """The chunks of bars that `agg` runs on, one by one."""
+        assets, bars = self._x.shape
         # rolling multiplication will consume lot of memory, split it by size
-        memory_usage = self.values.nelement() * win / (1024.0**3)
+        memory_usage = assets * bars * self.win * self.win / (1024.0**3)
         memory_usage *= Rolling._split_multi
-        step = max(int(self.values.shape[1] / memory_usage), 1)
-        boundary = list(range(0, self.values.shape[1], step)) + [self.values.shape[1]]
-        self.split = list(itertools.pairwise(boundary))
-
-        if _adjustment is not None:
-            rolling_adj = Rolling(_adjustment, win)
-            self.adjustments = rolling_adj.values
-            self.adjustment_last = rolling_adj.last_nonnan()[:, :, None]
-        else:
-            self.adjustments = None
-            self.adjustment_last = None
+        step = max(int(bars / memory_usage), 1)
+        boundary = [*range(0, bars, step), bars]
+        return list(itertools.pairwise(boundary))
 
     def cpu(self):
-        # un unfold, else will still got cuda out of memory
-        size = (self.values.shape[0], self.values.shape[1] + self.values.shape[2] - 1)
-        new_x = self.values.as_strided(size, (size[1], 1)).cpu()
-        self.values = new_x.unfold(1, self.win, 1)
-        if self.adjustments is not None:
-            size = (
-                self.adjustments.shape[0],
-                self.adjustments.shape[1] + self.adjustments.shape[2] - 1,
-            )
-            new_x = self.adjustments.as_strided(size, (size[1], 1)).cpu()
-            self.adjustments = new_x.unfold(1, self.win, 1)
-            self.adjustment_last = self.adjustment_last.cpu()
-        self.device = new_x.device
+        self._x = self._x.cpu()
+        if self._multipliers is not None:
+            self._multipliers = self._multipliers.cpu()
+        # not the windows, unfolded they would fill the memory
+        self._values = self._adjustments = self._adjustment_last = None
+        self.device = self._x.device
         return self
 
     def adjust(self, s=None, e=None) -> torch.Tensor:
@@ -550,61 +933,230 @@ class Rolling:
         ]
         return torch.cat(seq, dim=1)
 
+    @property
+    def _is_series(self) -> bool:
+        """Numbers, and nothing before the first bar. The rest is for `agg`."""
+        numbers = self._x.is_floating_point()
+        if self._multipliers is not None:
+            numbers = numbers and self._multipliers.is_floating_point()
+        return numbers and self._fill != self._fill
+
+    @functools.cached_property
+    def _scale_has_gaps(self) -> bool:
+        return self._multipliers is not None and bool(torch.isnan(self._multipliers).any())
+
+    def _complete(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The series, and its multipliers without NaN. A value without one is missing."""
+        x, multipliers = self._x, self._multipliers
+        if self._scale_has_gaps:
+            x = x.masked_fill(torch.isnan(multipliers), np.nan)
+            # first forward, a window is in the scale of its last valid multiplier
+            multipliers = pad_2d(pad_2d(multipliers).flip(1)).flip(1).nan_to_num_(1)
+        return x, multipliers
+
+    def _in_blocks(self, statistic: Callable, op: Callable, *others: Rolling, axis=2):
+        """
+        Runs `statistic` on the series in blocks. It has to give the same as `agg(op, *others)`,
+        which does what can't be done in blocks.
+        """
+        assert all(r.win == self.win for r in others), "`others` must have same `win` with `self`"
+        if axis not in (2, -1) or not all(r._is_series for r in (self, *others)):
+            return self.agg(op, *others)
+
+        series = [r._complete() for r in (self, *others)]
+        types = [tensor.dtype for pair in series for tensor in pair if tensor is not None]
+        out = self._x.new_empty(self._x.shape, dtype=functools.reduce(torch.promote_types, types))
+        win = min(self.win, out.shape[1])  # a longer window has the same bars
+        scales = [scale for _, scale in series if scale is not None]
+        events = _find_events(scales) if scales and win > 1 else ((), ())
+        if len(events[0]) > out.numel() // 4:
+            return self.agg(op, *others)  # faster than a series for each of them
+
+        _run_in_blocks(statistic, [x for x, _ in series], win, out)
+        if len(events[0]) > 0:
+            _run_over_events(statistic, series, events, win, out)
+        # without the sign of 0 / 0, see `sort_nan_last`, a factor can have a sort of its own
+        return out.nan_to_num_(np.nan, np.inf, -np.inf)
+
     def loc(self, i):
         if i == -1:
-            # last doesn't need to adjust, just return directly
-            return self.values[:, :, i]
+            # last doesn't need to adjust, just return directly. But not the series itself, that
+            # can be a result other factors still have to read.
+            return self._x.clone()
+        if not (isinstance(i, int) and self._is_series):
+            return self.agg(lambda x: x[:, :, i])
 
-        def _loc(x):
-            return x[:, :, i]
-
-        return self.agg(_loc)
+        bars = self._x.shape[1]
+        back = min(self.win - 1 - range(self.win)[i], bars)
+        x, multipliers = self._complete()
+        ret = x[:, : bars - back]
+        if multipliers is not None:
+            ret = rescale(ret, multipliers[:, : bars - back], multipliers[:, back:])
+        return torch.nn.functional.pad(ret, (back, 0), value=np.nan)
 
     def last(self):
         return self.loc(-1)
 
     def last_nonnan(self, offset=0):
-        return self.agg(lambda x: nanlast(x, dim=2, offset=offset))
+        """The last valid value of the window, `offset`: ignore the first n bars of it."""
+        if not (self._is_series and 0 <= offset < self.win):
+            return self.agg(lambda x: nanlast(x, dim=2, offset=offset))
+
+        x, multipliers = self._complete()
+        out_type = x.dtype if multipliers is None else torch.result_type(x, multipliers)
+        ret = x.to(out_type, copy=True, memory_format=torch.contiguous_format)
+        # a valid last bar is the result, in its own scale, only the missing ones have to look back
+        source, target = _bars_in_gaps(torch.isnan(x), reach=self.win - 1 - offset)
+        found = x.take(source)
+        if multipliers is not None:
+            found = rescale(found, multipliers.take(source), multipliers.take(target))
+        ret.view(-1)[target] = found
+        return ret
 
     def first(self):
         return self.loc(0)
 
-    def sum(self, axis=2):
-        return self.agg(lambda x: x.sum(dim=axis))
+    def count(self):
+        """How many values of the window are valid."""
+        if not self._is_series:
+            return self.agg(lambda x: (~torch.isnan(x)).to(Global.float_type).sum(dim=2))
+        missing = torch.isnan(self._x)
+        if self._multipliers is not None:
+            missing |= torch.isnan(self._multipliers)
+        # whole numbers have no rounding, so here the difference of two running sums is exact
+        running = (~missing).cumsum(1, dtype=torch.int32)
+        count = running.clone()
+        count[:, self.win :] -= running[:, : -self.win]
+        return count.to(Global.float_type)
 
-    def nansum(self, axis=2):
-        return self.agg(lambda x: nansum(x, dim=axis))
+    def sum(self, axis=2):
+        def statistic(samples, x):
+            return _block_sum(samples, x, min_count=self.win)
+
+        return self._in_blocks(statistic, lambda x: x.sum(dim=axis), axis=axis)
+
+    def nansum(self, axis=2, min_count=0):
+        """A window with less than `min_count` valid values is NaN, an empty one is 0 by default."""
+
+        def op(x):
+            return _need_samples(nansum(x, dim=axis), x, min_count, axis)
+
+        def statistic(samples, x):
+            return _block_sum(samples, x, min_count)
+
+        return self._in_blocks(statistic, op, axis=axis)
 
     def nanprod(self, axis=2):
         return self.agg(lambda x: nanprod(x, dim=axis))
 
     def mean(self, axis=2):
-        return self.agg(lambda x: x.sum(dim=axis) / self.win)
+        return self.sum(axis) / self.win
 
     def nanmean(self, axis=2):
-        return self.agg(lambda x: nanmean(x, dim=axis))
+        return self._in_blocks(_block_mean, lambda x: nanmean(x, dim=axis), axis=axis)
+
+    def nanaverage(self, weight: Rolling):
+        """The mean weighted by another series, of the bars valid in both."""
+        return self._in_blocks(_block_average, lambda x, w: nanaverage(x, w, dim=2), weight)
+
+    def _spread(self, op: Callable, axis=2, root=False, **options):
+        def statistic(samples, x):
+            variance = _block_var(samples, x, **options)
+            # here, because a variance can be too large for float32 while its root isn't
+            return variance.sqrt_() if root else variance
+
+        return self._in_blocks(statistic, op, axis=axis)
 
     def std(self, axis=2):
         # unbiased=False eq ddof=0
-        return self.agg(lambda x: x.std(unbiased=False, dim=axis))
+        def op(x):
+            return x.std(unbiased=False, dim=axis)
+
+        if self.win == 1:
+            return self.agg(op)  # it's 0, in blocks a single bar has no spread
+        return self._spread(op, axis, min_count=self.win, root=True)
 
     def nanstd(self, axis=2, ddof=0):
-        return self.agg(lambda x: nanstd(x, dim=axis, ddof=ddof))
+        return self._spread(lambda x: nanstd(x, dim=axis, ddof=ddof), axis, ddof=ddof, root=True)
 
     def var(self, axis=2):
-        return self.agg(lambda x: x.var(unbiased=False, dim=axis))
+        def op(x):
+            return x.var(unbiased=False, dim=axis)
 
-    def nanvar(self, axis=2):
-        return self.agg(lambda x: nanvar(x, dim=axis, ddof=0))
+        if self.win == 1:
+            return self.agg(op)
+        return self._spread(op, axis, min_count=self.win)
+
+    def nanvar(self, axis=2, ddof=0):
+        return self._spread(lambda x: nanvar(x, dim=axis, ddof=ddof), axis, ddof=ddof)
+
+    def _highest(self, op: Callable, min_count=1):
+        def statistic(samples, x):
+            return _block_extreme(samples, x, torch.cummax, torch.maximum, -np.inf, min_count)
+
+        return self._in_blocks(statistic, op)
+
+    def _lowest(self, op: Callable, min_count=1):
+        def statistic(samples, x):
+            return _block_extreme(samples, x, torch.cummin, torch.minimum, np.inf, min_count)
+
+        return self._in_blocks(statistic, op)
 
     def max(self):
-        return self.agg(lambda x: x.max(dim=2)[0])
+        return self._highest(lambda x: x.max(dim=2)[0], min_count=self.win)
 
     def min(self):
-        return self.agg(lambda x: x.min(dim=2)[0])
+        return self._lowest(lambda x: x.min(dim=2)[0], min_count=self.win)
 
     def nanmax(self):
-        return self.agg(lambda x: nanmax(x, dim=2))
+        return self._highest(lambda x: nanmax(x, dim=2))
 
     def nanmin(self):
-        return self.agg(lambda x: nanmin(x, dim=2))
+        return self._lowest(lambda x: nanmin(x, dim=2))
+
+    def zscore(self):
+        """The distance of the last bar to the mean of the window, in standard deviations."""
+        return self._in_blocks(_block_zscore, _zscore_of_last)
+
+    def cov(self, other: Rolling, ddof=1, min_count=None):
+        """
+        Covariance with another series, of the bars valid in both. A window with less than
+        `min_count` of them is NaN.
+        """
+        min_count = min_count or 0
+
+        def op(x, y):
+            return _need_samples(covariance(x, y, dim=2, ddof=ddof), x * y, min_count)
+
+        def statistic(samples, x, y):
+            return _block_cov(samples, x, y, ddof, min_count)
+
+        return self._in_blocks(statistic, op, other)
+
+    def corr(self, other: Rolling, ddof=1, min_count=None):
+        """
+        Correlation with another series, of the bars valid in both. A window with less than
+        `min_count` of them is NaN. `ddof` cancels out, it only needs more bars than that.
+        """
+        min_count = min_count or 0
+
+        def op(x, y):
+            return _need_samples(pearsonr(x, y, dim=2, ddof=ddof), x * y, min_count)
+
+        def statistic(samples, x, y):
+            return _block_corr(samples, x, y, max(ddof + 1, 2, min_count))
+
+        return self._in_blocks(statistic, op, other)
+
+    def mul(self, other: Rolling) -> Rolling:
+        """The windows of the product of two series, each in its own scale of the last bar."""
+        assert other.win == self.win, "`other` must have same `win` with `self`"
+        (x, scale), (y, other_scale) = self._complete(), other._complete()
+        product = x * y
+        if scale is None:
+            scale = other_scale
+        elif other_scale is not None:
+            # in the type of the result, so it isn't rounded to float32 for a float64 series
+            dtype = torch.promote_types(product.dtype, torch.result_type(scale, other_scale))
+            scale = scale.to(dtype) * other_scale.to(dtype)
+        return Rolling(product, self.win, scale, self._fill * other._fill)

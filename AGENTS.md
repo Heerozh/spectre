@@ -111,8 +111,9 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   DataFrame column of any type, or several joined by commas. The helpers add `date` to a column, so
   `zscore(groupby='sector')` is each sector on each date. A column set on `factor.groupby` by hand
   pools all loaded rows, including future ones, and so does `'asset'`.
-- `win > 1` gives a `Rolling`, whose `.values` is `[asset, bar, win]`. Inputs that are not factors
-  are passed through unchanged.
+- `win > 1` gives a `Rolling`, whose `.values` is `[asset, bar, win]`. Reading `.values` unfolds the
+  windows, the named statistics don't need them. Inputs that are not factors are passed through
+  unchanged.
 - All shapes include the history loaded before `start`, not only the requested range.
 - A factor can return `[asset, bar, n]` for multiple outputs. Select one with `factor[i]` before
   adding it to the engine or rolling it.
@@ -164,10 +165,11 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   counting code relies on 0 and 1. `ts_sum`, `ts_prod` and `xs_sum` give NaN at the factor level.
   One sample has no variance with any `ddof`, a 0 would read as the lowest risk of the date.
   Paired calculations use the samples valid in both inputs, `nanaverage` for a weighted mean.
-- **A statistic of equal values must be measured from their lowest value.** The mean of equal values
-  rounds away from them, which leaves a tiny std and scores of ±1. `nanmean`, `nanaverage`, `nanvar`
-  and `pearsonr` do this, so `close - EMA(20)` of a flat series is 0, and `Rolling` rescales through a
-  ratio for the same reason, it is exactly 1 without an event.
+- **A statistic of equal values must be measured from one of them.** The mean of equal values rounds
+  away from them, which leaves a tiny std and scores of ±1. `nanmean`, `nanaverage`, `nanvar` and
+  `pearsonr` take the lowest value, so `close - EMA(20)` of a flat series is 0. The statistics of
+  `Rolling` take any value of the window, see `_Deviations`, and it rescales through a ratio for the
+  same reason, which is exactly 1 without an event.
 - **Some results still depend on `start`.** `fill_na(ffill=True)` has an unbounded look-back, a
   group of `'asset'` pools the loaded rows, so it moves with the history other factors need, and a
   window over a cross-section on an asset with gaps averages as many bars as have complete dates.
@@ -188,6 +190,18 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   so it doesn't depend on `start`.
 - **`Rolling.agg` splits time into chunks** to limit memory. Its callback gets
   `[asset, chunk, win]`, must return `[asset, chunk]`, and cannot assume it sees every bar.
+- **The named statistics of `Rolling` must give the same as `agg`.** `agg` with the kernels is the
+  reference, and `tests/parallel/test_rolling.py` compares them on everything that can be in the
+  data, so put a new statistic into its tables. They work on blocks of `win` bars, because the
+  difference of two running sums isn't the sum of a window: an inf or the rounding of a large value
+  stays in it for good. The blocks see raw values, and each event gets a series of its own for the
+  windows over it. Don't rescale a statistic instead: one rounding more, and a new high isn't equal
+  to the close it comes from, and a flat series has a spread.
+- **Rounding must not break ties.** A rank makes a difference in the last bit as large as any other.
+  The statistics of whole numbers are exact, so all windows with the same share of gains tie, and
+  the correlation of a series with itself is exactly 1. But equal windows of two assets can differ
+  in the last bit in float64, because their blocks start on other bars. So a statistic of one series
+  for all assets, like a market mean, only ties in float32.
 - **Sort with `sort_nan_last`.** CUDA puts a NaN with a sign before all numbers if there are more
   than 128 values, and 0 / 0 has a sign in float64. A test with a few assets doesn't show it.
 - **Filters are not masks.** `engine.set_filter` only drops output rows after everything is

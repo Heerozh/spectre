@@ -781,11 +781,20 @@ class LogReturns(factors.CustomFactor):
 
 ### win > 1
 If rolling window is required(`win > 1`), all `inputs` data will be wrapped into
-`spectre.parallel.Rolling`.
+`spectre.parallel.Rolling`. Use its own statistics if you can, they take about the same time and
+VRAM for every `win`:
 
-This is just an unfolded `tensor` data, but because the data is very large after unfolded, for
-better performance and saving VRAM, the rolling class automatically splits the data into multiple
-small chunks. You need to use the `agg` method to operating `tensor`.
+| Method | Value of each window |
+|--------|----------------------|
+| `nanmean()` `nansum()` `nanstd()` `nanvar()` `nanmax()` `nanmin()` | of its valid bars |
+| `mean()` `sum()` `std()` `var()` `max()` `min()` | NaN if any bar is missing |
+| `first()` `last()` `loc(i)` `last_nonnan()` | one of its bars |
+| `count()` | how many bars are valid |
+| `zscore()` | distance of the last bar to the mean, in standard deviations |
+| `corr(other)` `cov(other)` | with another input, NaN with less than `min_count` pairs |
+| `nanaverage(weight)` | mean weighted by another input |
+| `mul(other)` | a `Rolling` of the product of two inputs, like `close.mul(volume).nanmean()` |
+
 ```python
 from spectre import factors, parallel
 
@@ -798,10 +807,14 @@ class OvernightReturn(factors.CustomFactor):
         ret = opens.last() / closes.first() - 1
         return ret
 ```
-The `closes.first()` above is just a helper method for `closes.agg(lambda x: x[:, :, 0])`,
-where `x[:, :, 0]` return the first element of rolling window. The first dimension of `x` is the
-asset, the second dimension is each bar, and the third dimension is the bar price and historical
-price with `win` length, and `Rolling.agg` runs on all the chunks and combines them.
+For anything else there is the `agg` method, it passes the unfolded `tensor` data to your function.
+That data is very large, so for better performance and saving VRAM, `agg` automatically splits it
+into multiple small chunks, runs on all of them and combines the results. Its time grows with `win`.
+
+The `closes.first()` above is the same as `closes.agg(lambda x: x[:, :, 0])`, where `x[:, :, 0]`
+return the first element of rolling window. The first dimension of `x` is the asset, the second
+dimension is each bar, and the third dimension is the bar price and historical price with `win`
+length.
 
         +------------------win=3-------------------+
         |          history_t-2 curr_bar_value      |

@@ -15,7 +15,6 @@ from ..config import Global
 from ..parallel import (
     DeviceConstant,
     Rolling,
-    covariance,
     linear_regression_1d,
     nanmax,
     nanmean,
@@ -222,20 +221,14 @@ class RollingCorrelation(CustomFactor):
     _min_win = 2
 
     def compute(self, x, y):
-        def _corr(_x, _y):
-            return pearsonr(_x, _y, dim=2, ddof=1)
-
-        return x.agg(_corr, y)
+        return x.corr(y, ddof=1)
 
 
 class RollingCovariance(CustomFactor):
     _min_win = 2
 
     def compute(self, x, y):
-        def _cov(_x, _y):
-            return covariance(_x, _y, dim=2, ddof=1)
-
-        return x.agg(_cov, y)
+        return x.cov(y, ddof=1)
 
 
 class XSMaxCorrCoef(CrossSectionFactor):

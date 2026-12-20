@@ -487,3 +487,39 @@ def test_same_scale():
     shifted = column.shift(1)
     shifted._scale = shifted._find_scale()
     assert same_scale(column, shifted) is None
+
+
+WINDOWS = {
+    "ma": lambda: factors.MA(5),
+    "std": lambda: factors.STDDEV(5),
+    "max": lambda: high.ts_max(5),
+    "min": lambda: low.ts_min(5),
+    "sum": lambda: volume.ts_sum(5),
+    "count": lambda: close.ts_count(5),
+    "returns": lambda: factors.Returns(5),
+    "zscore": lambda: factors.RollingZScoreFactor(5, inputs=[close]),
+    "corr": lambda: factors.RollingCorrelation(5, inputs=[close, volume]),
+    "cov": lambda: factors.RollingCovariance(5, inputs=[close, volume]),
+    "vwap": lambda: factors.VWAP(5),
+    "dollar volume": lambda: factors.AverageDollarVolume(5),
+    "ma of ma": lambda: factors.MA(5, inputs=[factors.MA(3)]),
+}
+
+
+@pytest.mark.parametrize("last_bar", [SPLIT_ON - 1, SPLIT_ON, DIVIDEND_ON - 1])
+@pytest.mark.parametrize("name", WINDOWS)
+def test_later_events_change_no_window(dirty_panel, device, name, last_bar):
+    """They are in the multipliers of the older bars, as soon as the bars after them are loaded."""
+    last = DIRTY_DATES[last_bar]
+    results = []
+    for panel in (dirty_panel.loc[:last], dirty_panel):
+        engine = factors.FactorEngine(
+            spectre.data.MemoryLoader(panel, DIRTY_OHLCV, DIRTY_ADJUSTMENTS)
+        )
+        if device == "cuda":
+            engine.to_cuda()
+        engine.add(WINDOWS[name](), "test")
+        results.append(engine.run(DIRTY_DATES[START], panel.index[-1][0], delay_factor=False).test)
+    before, now = results
+    assert_array_equal(before.index, now.loc[:last].index)
+    assert_allclose(now.loc[:last], before, rtol=1e-5, atol=1e-6)

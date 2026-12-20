@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from ..config import Global
-from ..parallel import nanaverage, nanmax, nanmean, nanmin
+from ..parallel import nanaverage, nanmax, nanmin
 from .engine import OHLCV
 from .factor import BaseFactor, CustomFactor, _same_scale
 
@@ -52,7 +52,7 @@ class WeightedAverageValue(CustomFactor):
     _own_bar_scale = True
 
     def compute(self, base, weight):
-        return base.agg(lambda _base, _weight: nanaverage(_base, _weight, dim=2), weight)
+        return base.nanaverage(weight)
 
 
 class LinearWeightedAverage(CustomFactor):
@@ -157,7 +157,7 @@ class AverageDollarVolume(CustomFactor):
         if self.win == 1:
             return closes * volumes
         else:
-            return closes.agg(lambda c, v: nanmean(c * v, dim=2), volumes)
+            return closes.mul(volumes).nanmean()
 
 
 class AnnualizedVolatility(CustomFactor):

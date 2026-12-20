@@ -138,14 +138,14 @@ class AnyNonNaNFactor(FilterFactor):
     _min_win = 2
 
     def compute(self, data: Rolling) -> torch.Tensor:
-        return (~torch.isnan(data.values)).any(dim=2)
+        return data.count() > 0
 
 
 class AllNonNaNFactor(FilterFactor):
     _min_win = 2
 
     def compute(self, data: Rolling) -> torch.Tensor:
-        return (~torch.isnan(data.values)).all(dim=2)
+        return data.count() == data.win
 
 
 class InvertFactor(FilterFactor):

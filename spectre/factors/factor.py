@@ -1044,7 +1044,7 @@ class SumFactor(CustomFactor):
     _own_bar_scale = True
 
     def compute(self, data: Rolling) -> torch.Tensor:
-        return data.agg(lambda x: _nan_if_empty(nansum, x, dim=2))
+        return data.nansum(min_count=1)
 
 
 class UniqueTSSumFactor(CustomFactor):
@@ -1101,10 +1101,7 @@ class NonNaNCountFactor(CustomFactor):
     _min_win = 2
 
     def compute(self, data: Rolling) -> torch.Tensor:
-        def _nan_count(_data):
-            return (~torch.isnan(_data)).to(Global.float_type).sum(dim=2)
-
-        return data.agg(_nan_count)
+        return data.count()
 
 
 class TypeCastFactor(CustomFactor):
@@ -1285,14 +1282,7 @@ class RollingZScoreFactor(CustomFactor):
     _min_win = 2
 
     def compute(self, data) -> torch.Tensor:
-        def _rolling_zscore(_data):
-            # from the lowest value, so rounding doesn't give equal values a spread
-            samples = _data - nanmin(_data, dim=2).unsqueeze(-1)
-            std = nanstd(samples, dim=2)
-            std = std.masked_fill(std == 0, np.nan)
-            return (samples[:, :, -1] - nanmean(samples, dim=2)) / std
-
-        return data.agg(_rolling_zscore)
+        return data.zscore()
 
 
 class QuantileClassifier(CrossSectionFactor):
