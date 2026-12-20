@@ -488,6 +488,9 @@ COLUMN_GROUP_HELPERS = {
     "xs_sum": lambda f, g: f.xs_sum(groupby=g),
     "quantile": lambda f, g: f.quantile(2, mask=f > 0, groupby=g),
     "mad_clamp": lambda f, g: f.mad_clamp(3, groupby=g),
+    "rank": lambda f, g: f.rank(groupby=g),
+    "to_weight": lambda f, g: f.to_weight(groupby=g),
+    "winsorizing": lambda f, g: f.winsorizing(0.3, groupby=g),
 }
 each_group_helper = pytest.mark.parametrize("helper", COLUMN_GROUP_HELPERS)
 
@@ -1192,7 +1195,7 @@ def holes_panel(request):
     return df
 
 
-def run_on(panel, device, factor, filter_=None, start=5):
+def run_on(panel, device, factor, filter_=None, start=5, end=-1):
     ohlcv = ["open", "high", "low", "close", "volume"]
     engine = factors.FactorEngine(spectre.data.MemoryLoader(panel, ohlcv, None))
     if device == "cuda":
@@ -1201,7 +1204,7 @@ def run_on(panel, device, factor, filter_=None, start=5):
     engine.add(factor, "test")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return engine.run(GROUP_DATES[start], GROUP_DATES[-1], delay_factor=False).test
+        return engine.run(GROUP_DATES[start], GROUP_DATES[end], delay_factor=False).test
 
 
 mask_column = factors.ColumnDataFactor(("mask",), should_delay=False) > 0
@@ -1262,3 +1265,80 @@ def test_single_asset_without_a_group(holes_panel, device):
     expected = one.sector.loc[GROUP_DATES[5] :]
     assert_array_equal(result.isna(), expected.isna())
     assert (result.dropna() == 0).all()
+
+
+# ------------------------------ ranks in a sector ------------------------------
+
+
+def wide_panel():
+    """300 assets in 8 sectors, some of them have none, and some values tie or are missing."""
+    rng = np.random.default_rng(4)
+    index = pd.MultiIndex.from_product(
+        [GROUP_DATES[:20], [f"A{i:03d}" for i in range(300)]], names=["date", "asset"]
+    )
+    df = pd.DataFrame({"open": rng.normal(size=len(index)).round(2)}, index=index)
+    df["open"] = df.open.mask(rng.random(len(df)) < 0.05)
+    for column in ("high", "low", "close", "volume"):
+        df[column] = df.open
+    sector = rng.integers(0, 9, 300).astype(float)
+    df["sector"] = np.tile(np.where(sector == 8, nan, sector), 20)
+    df["mask"] = (rng.random(len(df)) < 0.7).astype(float)
+    return df
+
+
+def run_wide(panel, device, factor):
+    return run_on(panel, device, factor, start=0, end=19)
+
+
+def in_sectors(panel, values):
+    return values.groupby([panel.index.get_level_values("date"), panel.sector])
+
+
+each_mask = pytest.mark.parametrize("mask", [None, mask_column], ids=["all", "mask"])
+
+
+@each_mask
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("method", ["average", "dense", "ordinal"])
+def test_rank_in_a_sector(device, method, normalize, ascending, mask):
+    panel = wide_panel()
+    factor = open_price.rank(ascending, mask, normalize, method, groupby="sector")
+    values = panel.open if mask is None else panel.open.where(panel["mask"] > 0)
+    expected = in_sectors(panel, values).rank(
+        "first" if method == "ordinal" else method, ascending=ascending, pct=normalize
+    )
+    assert_allclose(run_wide(panel, device, factor), expected, rtol=1e-6)
+
+
+@each_mask
+@pytest.mark.parametrize("n", [3, 0.25])
+@pytest.mark.parametrize("side", ["top", "bottom"])
+def test_top_of_a_sector(device, side, n, mask):
+    panel = wide_panel()
+    factor = getattr(open_price, side)(n, mask=mask, groupby="sector")
+    values = panel.open if mask is None else panel.open.where(panel["mask"] > 0)
+    groups = in_sectors(panel, values)
+    limit = n if n >= 1 else np.floor(groups.transform("count") * n)
+    expected = groups.rank("first", ascending=side == "bottom") <= limit
+    assert_array_equal(run_wide(panel, device, factor), expected)
+
+
+@each_mask
+@pytest.mark.parametrize(
+    "helper",
+    [lambda f, **k: f.to_weight(**k), lambda f, **k: f.winsorizing(0.1, **k)],
+    ids=["to_weight", "winsorizing"],
+)
+def test_helper_in_a_sector_is_the_one_masked_by_it(device, helper, mask):
+    panel = wide_panel()
+    result = run_wide(panel, device, helper(open_price, mask=mask, groupby="sector"))
+    assert result[panel.sector.isna()].isna().all()
+    sector = factors.ColumnDataFactor(("sector",), should_delay=False)
+    for i in range(8):
+        only = sector == float(i)
+        one = run_wide(
+            panel, device, helper(open_price, mask=only if mask is None else only & mask)
+        )
+        rows = panel.sector == i
+        assert_allclose(result[rows], one[rows], rtol=1e-6, atol=1e-7)

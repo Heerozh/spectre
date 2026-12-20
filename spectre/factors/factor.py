@@ -163,19 +163,24 @@ class BaseFactor:
         type, 100 * 0.29 is 28.999999999999996 in float64, so it goes up by a few rounding errors.
         """
         rounding = 2 * float(np.finfo(type(n)).eps)
-        return XSMax(inputs=[rank_data]).double() * (float(n) * (1 + rounding))
+        count = XSMax(inputs=[rank_data])
+        count.groupby = rank_data.groupby
+        return count.double() * (float(n) * (1 + rounding))
 
-    def top(self, n: float, mask: BaseFactor = None):
-        """Cross-section top values"""
-        rank_data = self.rank(ascending=False, mask=mask, method="ordinal")
+    def top(self, n: float, mask: BaseFactor = None, groupby: str = "date"):
+        """
+        Cross-section top values, the `n` highest of each group, or that fraction of them. See
+        `_cross_section` for `groupby`.
+        """
+        rank_data = self.rank(ascending=False, mask=mask, method="ordinal", groupby=groupby)
         if isinstance(n, (float, np.floating)):
             assert 0 < n < 1
             return rank_data <= self._rank_of_fraction(rank_data, n)
         else:
             return rank_data <= n
 
-    def bottom(self, n: float, mask: BaseFactor = None):
-        rank_data = self.rank(ascending=True, mask=mask, method="ordinal")
+    def bottom(self, n: float, mask: BaseFactor = None, groupby: str = "date"):
+        rank_data = self.rank(ascending=True, mask=mask, method="ordinal", groupby=groupby)
         if isinstance(n, (float, np.floating)):
             assert 0 < n < 1
             return rank_data <= self._rank_of_fraction(rank_data, n)
@@ -193,15 +198,24 @@ class BaseFactor:
             return groupby
         return "date," + groupby
 
-    def rank(self, ascending=True, mask: BaseFactor = None, normalize=False, method="average"):
+    def rank(
+        self,
+        ascending=True,
+        mask: BaseFactor = None,
+        normalize=False,
+        method="average",
+        groupby: str = "date",
+    ):
         """
-        Cross-section rank. `normalize` makes it a share of the valid values of the date, like
-        `pct=True` of pandas.
+        Cross-section rank, see `_cross_section` for `groupby`. `normalize` makes it a share of the
+        valid values of the group, like `pct=True` of pandas. `method` is 'average', 'dense' or
+        'ordinal'.
         """
         factor = RankFactor(inputs=(self._numeric(),), mask=mask)
         factor.method = method
         factor.ascending = ascending
         factor.normalize = normalize
+        factor.groupby = self._cross_section(groupby)
         return factor
 
     def zscore(self, groupby: str = "date", mask: BaseFactor = None, weight: BaseFactor = None):
@@ -295,9 +309,13 @@ class BaseFactor:
         factor.groupby = self._cross_section(groupby)
         return factor
 
-    def to_weight(self, demean=True, mask: BaseFactor = None):
-        """factor value to portfolio weight, which sum(abs(weight)) == 1"""
+    def to_weight(self, demean=True, mask: BaseFactor = None, groupby: str = "date"):
+        """
+        factor value to portfolio weight, which sum(abs(weight)) == 1 in each group, see
+        `_cross_section` for `groupby`.
+        """
         factor = ToWeightFactor(inputs=(self._numeric(),), mask=mask)
+        factor.groupby = self._cross_section(groupby)
         factor.demean_weight = demean
         return factor
 
@@ -397,9 +415,10 @@ class BaseFactor:
         factor.m_is_mean = mean
         return factor
 
-    def winsorizing(self, z: float = 0.05, mask: BaseFactor = None):
-        """Cross-section winsorizing clamp"""
+    def winsorizing(self, z: float = 0.05, mask: BaseFactor = None, groupby: str = "date"):
+        """Cross-section winsorizing clamp, see `_cross_section` for `groupby`."""
         factor = WinsorizingFactor(inputs=(self._numeric(),))
+        factor.groupby = self._cross_section(groupby)
         assert 0 < z < 1
         factor.z = z
         factor.set_mask(mask)
