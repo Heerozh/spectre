@@ -32,6 +32,7 @@ from ..parallel import (
 )
 from ..parallel.algorithmic import nanprod, sort_nan_last
 from ..plotting import plot_factor_diagram
+from .mask import ComputedMask, ValidSlots, on_valid_slots
 
 if TYPE_CHECKING:
     from .engine import FactorEngine
@@ -439,8 +440,9 @@ class BaseFactor:
 
     def _regroup_by_other(self, factor, factor_out):
         if factor.groupby != self.groupby:
-            ret = self._engine.revert_(factor_out, factor.groupby, type(factor).__name__)
-            return self._regroup(ret)
+            return self._engine.regroup_(
+                factor_out, factor.groupby, self.groupby, type(factor).__name__
+            )
         else:
             return factor_out
 
@@ -582,7 +584,7 @@ class CustomFactor(BaseFactor):
         if self._mask_out is None:
             mask = ~self._engine.get_group_padding_mask(self.groupby)
         else:
-            mask = self._regroup_by_other(self._get_mask_factor(), self._mask_out)
+            mask = self._mask_out.clone()  # the engine keeps the one of the filter for later runs
         return mask.cpu() if self._computing_on_cpu else mask
 
     def get_total_backwards_(self) -> int:
@@ -686,6 +688,7 @@ class CustomFactor(BaseFactor):
             self._cache_stream = None
         self._ref_count = 0
         self._scale = None
+        self._mask_out = None  # `compute` can fail before it's cleared
 
         if self.inputs:
             for upstream in self.inputs:
@@ -742,7 +745,8 @@ class CustomFactor(BaseFactor):
                     upstream.pre_compute_(engine, start, end)
 
         mask_factor = self._get_mask_factor()
-        if mask_factor is not None:
+        # the engine computes its filter itself, before the factors, or still has it
+        if mask_factor is not None and mask_factor is not engine.get_filter():
             mask_factor.pre_compute_(engine, start, end)
 
         self._scale = self._find_scale()
@@ -758,24 +762,23 @@ class CustomFactor(BaseFactor):
             slots = slots.unsqueeze(-1)
         return data.masked_fill(slots, False if data.dtype == torch.bool else np.nan)
 
-    def _format_input(self, upstream, upstream_out, mask_factor, mask_out):
-        # If input.groupby not equal self.groupby, convert it
-        ret = self._regroup_by_other(upstream, upstream_out)
-
-        if mask_out is not None:
-            mask = self._regroup_by_other(mask_factor, mask_out)
-            if ret.dtype == torch.bool:
-                ret = ret.masked_fill(~mask, False)
-            else:
-                ret = ret.masked_fill(~mask, np.nan)
+    def _format_input(self, upstream, upstream_out, mask_factor, slots: ValidSlots | None):
+        if slots is not None:
+            ret = slots.pack(upstream_out, upstream.groupby)
+        else:
+            # If input.groupby not equal self.groupby, convert it
+            ret = self._regroup_by_other(upstream, upstream_out)
+            if self._mask_out is not None:
+                ret = self._clear_slots(ret, ~self._mask_out)
 
         if self._reads_across_group:
             # only an input in the same group, a regroup has cleared the padding of the others
-            if upstream.groupby == self.groupby:
+            if upstream.groupby == self.groupby and slots is None:
                 ret = self._clear_slots(ret, self._engine.get_group_padding_mask(self.groupby))
             incomplete = self._engine.incomplete_rows_(self.groupby, upstream, mask_factor)
             if incomplete is not None:
-                ret = self._clear_slots(ret, incomplete)
+                # it's the same for all slots of a date, and the first one is never padding
+                ret = self._clear_slots(ret, incomplete if slots is None else incomplete[:, :1])
 
         # if need rolling and adjustment
         if self.win > 1:
@@ -818,43 +821,66 @@ class CustomFactor(BaseFactor):
                 self._cache_stream = self_stream
 
         # Calculate mask
-        mask_out = None
+        mask = None
         mask_factor = self._get_mask_factor()
         if mask_factor is not None:
-            mask_out = mask_factor.compute_(self_stream)
-            self._mask_out = mask_out
+            mask = self._engine.mask_(mask_factor, self_stream)
         # Calculate inputs
-        inputs = []
-        if self.inputs:
-            for upstream in self.inputs:
-                if isinstance(upstream, BaseFactor):
-                    out = upstream.compute_(self_stream)
-                    if self_stream:
-                        with torch.cuda.stream(self_stream):
-                            out = self._format_input(upstream, out, mask_factor, mask_out)
-                    else:
-                        out = self._format_input(upstream, out, mask_factor, mask_out)
-                    inputs.append(out)
-                else:
-                    inputs.append(upstream)
+        inputs = list(self.inputs or ())
+        for i, upstream in enumerate(inputs):
+            if isinstance(upstream, BaseFactor):
+                inputs[i] = upstream.compute_(self_stream)
 
         if self_stream:
             with torch.cuda.stream(self_stream):
-                out = self.compute(*inputs)
+                out = self._compute_masked(inputs, mask_factor, mask)
             down_stream.wait_event(self_stream.record_event())
         else:
-            try:
-                out = self.compute(*inputs)
-            except RuntimeError as e:
-                if "CUDA out of memory" in repr(e):
-                    out = self._compute_on_cpu(inputs)
-                else:
-                    raise
+            out = self._compute_masked(inputs, mask_factor, mask, retry_on_cpu=True)
 
-        self._mask_out = None
         if self._ref_count > 0:
             self._cache = out
         return out
+
+    def _find_slots(self, inputs: list, mask: ComputedMask | None) -> ValidSlots | None:
+        """The slots `compute` can do with, or None if it needs the full grid."""
+        if mask is None or not hasattr(type(self).compute, "on_valid_slots"):
+            return None
+        for upstream, data in zip(self.inputs, inputs):
+            if isinstance(data, torch.Tensor) and not (
+                isinstance(upstream, BaseFactor) and data.ndim == 2 and data.is_floating_point()
+            ):
+                return None  # in a bool tensor a masked slot isn't missing, it's a False
+        return mask.slots(self.groupby)
+
+    def _compute_masked(
+        self,
+        inputs: list,
+        mask_factor: BaseFactor | None,
+        mask: ComputedMask | None,
+        retry_on_cpu=False,
+    ) -> torch.Tensor:
+        """`compute` with the results of the `inputs`, in the layout of this factor."""
+        slots = self._find_slots(inputs, mask)
+        if mask is not None:
+            self._mask_out = mask.in_group(self.groupby) if slots is None else slots.valid
+
+        for i, upstream in enumerate(self.inputs or ()):
+            if isinstance(upstream, BaseFactor):
+                inputs[i] = self._format_input(upstream, inputs[i], mask_factor, slots)
+
+        try:
+            out = self.compute(*inputs)
+        except RuntimeError as e:
+            if not (retry_on_cpu and "CUDA out of memory" in repr(e)):
+                raise
+            out = self._compute_on_cpu(inputs)
+        self._mask_out = None
+
+        if slots is None:
+            return out
+        one_value = type(self).compute.on_valid_slots == "group"
+        return slots.unpack_group(out) if one_value else slots.unpack(out)
 
     def _compute_on_cpu(self, inputs) -> torch.Tensor:
         self._computing_on_cpu = True
@@ -1062,6 +1088,7 @@ class UniqueTSSumFactor(CustomFactor):
 
 
 class XSSumFactor(CrossSectionFactor):
+    @on_valid_slots("group")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         total = _nan_if_empty(nansum, data, dim=1).unsqueeze(-1)
         return total.expand(data.shape[0], data.shape[1])
@@ -1172,6 +1199,7 @@ class RankFactor(CrossSectionFactor):
     normalize = False
     method = "average"
 
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         return rankdata(
             data, 1, ascending=self.ascending, method=self.method, normalize=self.normalize
@@ -1195,6 +1223,11 @@ class RollingRankFactor(CustomFactor):
 class DemeanFactor(CrossSectionFactor):
     group_dict = None
 
+    def _find_slots(self, inputs, mask):
+        # pandas needs all rows
+        return super()._find_slots(inputs, mask) if self.group_dict is None else None
+
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor, beta) -> torch.Tensor:
         if self.group_dict is not None:
             s = self._revert_to_series(data)
@@ -1220,6 +1253,7 @@ class DemeanFactor(CrossSectionFactor):
 class DemedianFactor(CrossSectionFactor):
     nan_policy = "omit"
 
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         universe_mask = self._get_computed_mask()
         median, _ = masked_kth_value_1d(data, universe_mask, [0.5], nan_policy=self.nan_policy)
@@ -1228,6 +1262,7 @@ class DemedianFactor(CrossSectionFactor):
 
 
 class MeanFactor(CrossSectionFactor):
+    @on_valid_slots("group")
     def compute(self, data: torch.Tensor, weight=None, weight_sum=None) -> torch.Tensor:
         if weight is None:
             return nanmean(data).unsqueeze(-1).expand(data.shape[0], data.shape[1])
@@ -1237,6 +1272,7 @@ class MeanFactor(CrossSectionFactor):
 
 
 class MedianFactor(CrossSectionFactor):
+    @on_valid_slots("group")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         universe_mask = self._get_computed_mask()
         median, _ = masked_kth_value_1d(data, universe_mask, [0.5], nan_policy="omit")
@@ -1244,11 +1280,13 @@ class MedianFactor(CrossSectionFactor):
 
 
 class XSMax(CrossSectionFactor):
+    @on_valid_slots("group")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         return nanmax(data).unsqueeze(-1).expand(data.shape[0], data.shape[1])
 
 
 class XSMin(CrossSectionFactor):
+    @on_valid_slots("group")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         return nanmin(data).unsqueeze(-1).expand(data.shape[0], data.shape[1])
 
@@ -1258,6 +1296,7 @@ class ZScoreFactor(CrossSectionFactor):
         super().__init__(inputs=[data, weight], mask=mask)
         self.groupby = self._cross_section(groupby)
 
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor, weight=None) -> torch.Tensor:
         if not isinstance(weight, torch.Tensor) and weight == 0:
             std = nanstd(data).unsqueeze(-1)
@@ -1290,6 +1329,7 @@ class QuantileClassifier(CrossSectionFactor):
 
     bins = 5
 
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         return quantile(data, self.bins, dim=1)
 
@@ -1297,6 +1337,7 @@ class QuantileClassifier(CrossSectionFactor):
 class ToWeightFactor(CrossSectionFactor):
     demean_weight = True
 
+    @on_valid_slots("slots")
     def compute(self, data: torch.Tensor) -> torch.Tensor:
         if self.demean_weight:
             # from the lowest value, so rounding doesn't give equal values a spread
@@ -1330,6 +1371,7 @@ class MADClampFactor(CrossSectionFactor):
     nan_policy = "omit"
     m_is_mean = False  # switch to mean abs deviation
 
+    @on_valid_slots("slots")
     def compute(self, data, fill):
         ret = data.clone()
 
@@ -1372,6 +1414,7 @@ class WinsorizingFactor(CrossSectionFactor):
     z = 0.05
     nan_policy = "omit"
 
+    @on_valid_slots("slots")
     def compute(self, data):
         universe_mask = self._get_computed_mask()
         k_values, _ = masked_kth_value_1d(
@@ -1392,6 +1435,7 @@ class IQRNormalityFactor(CrossSectionFactor):
 
     nan_policy = "omit"
 
+    @on_valid_slots("group")
     def compute(self, data):
         universe_mask = self._get_computed_mask()
         k_values, _ = masked_kth_value_1d(

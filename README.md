@@ -601,6 +601,11 @@ Add a factor to engine.
 Set the Global Filter, engine deletes rows which Global Filter returns as False at the last step,
 affect all factors.
 
+The engine keeps the result of the filter, so running more factors on the same data doesn't compute
+it again. It notices a new filter, and a change of its factors, like another attribute, input or
+mask. It can't notice a change inside of a tensor, an array or a DataFrame that they hold, or in
+anything else that their `compute` reads. Call `engine.set_filter` again after that.
+
 
 ### FactorEngine.align_by_time
 

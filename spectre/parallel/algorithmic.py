@@ -17,67 +17,67 @@ from .constants import DeviceConstant
 
 
 class ParallelGroupBy:
-    """Fast parallel group by"""
-
-    GROUPBY_SORT_IN_GPU = False  # Enable it if your GPU >20G VRAM
+    """
+    Fast parallel group by. Rows become a grid of [group, place in the group], the groups in the
+    order of their keys and the rows of a group in their own order.
+    """
 
     def __init__(self, keys: torch.Tensor):
         assert keys.min() >= 0
         n = keys.shape[0]
-        # sort by key (keep key in GPU device)
-        relative_key = keys + torch.linspace(0, 0.9, n, dtype=torch.double, device=keys.device)
-        sorted_keys, sorted_indices = torch.sort(relative_key)
-        sorted_keys, sorted_indices = sorted_keys.int(), sorted_indices.cpu()
-        # get group boundary
-        diff = sorted_keys[1:] - sorted_keys[:-1]
-        boundary = (diff.nonzero(as_tuple=True)[0] + 1).tolist()
-        boundary = np.array([0] + boundary + [n])
-        del relative_key, sorted_keys, diff
-        # get inverse indices
-        width = np.diff(boundary).max()
-        groups = len(boundary) - 1
-        inverse_indices = sorted_indices.new_full((groups, width), n + 1)
-        for start, end, i in zip(boundary[:-1], boundary[1:], range(groups)):
-            inverse_indices[i, 0 : (end - start)] = sorted_indices[start:end]
-        # flatten inverse_indices for sorting
-        inverse_indices = inverse_indices.view(-1)
-        # sorting in CPU or GPU?
-        if self.GROUPBY_SORT_IN_GPU:
-            inverse_indices = inverse_indices.to(keys.device, non_blocking=True)
-            inverse_indices = torch.sort(inverse_indices)[1][:n]
-        else:
-            inverse_indices = torch.sort(inverse_indices)[1][:n]
-            inverse_indices = inverse_indices.to(keys.device, non_blocking=True)
-        # for fast split
-        take_indices = sorted_indices.new_full((groups, width), -1)
-        for start, end, i in zip(boundary[:-1], boundary[1:], range(groups)):
-            take_indices[i, 0 : (end - start)] = sorted_indices[start:end]
-        take_indices = take_indices.to(keys.device, non_blocking=True)
+        sorted_keys, order = torch.sort(keys, stable=True)
+        _, sizes = torch.unique_consecutive(sorted_keys, return_counts=True)
+        del sorted_keys
+        groups, width = len(sizes), int(sizes.max())
+        # int32 takes half of the memory, and the grid has to be huge to need more
+        index = torch.int32 if groups * width < 2**31 else torch.int64
+        places = torch.arange(width, device=keys.device)
+        starts = sizes.cumsum(0) - sizes
         # class members
-        self._boundary = boundary
-        self._sorted_indices = take_indices
-        self._padding_mask = take_indices == -1
-        self._inverse_indices = inverse_indices
-        self._width = width
-        self._groups = groups
         self._data_shape = (groups, width)
+        self._padding_mask = places >= sizes[:, None]
+        # the rows in the order of the groups, see `sort`
+        self._order = order.to(index)
+        # where each slot of the grid finds its value in that order, the padding after the last one
+        self._positions = (starts[:, None] + places).masked_fill_(self._padding_mask, n).to(index)
+        # where each row finds its value in the grid
+        cells = (~self._padding_mask).view(-1).nonzero()[:, 0]
+        self._inverse_indices = torch.empty_like(order).index_copy_(0, order, cells).to(index)
 
     @property
     def padding_mask(self):
         return self._padding_mask
 
-    def split(self, data: torch.Tensor) -> torch.Tensor:
-        ret = torch.take(data, self._sorted_indices)
-        if ret.dtype in {torch.int8, torch.int16, torch.int32, torch.int64}:
+    def sort(self, data: torch.Tensor) -> torch.Tensor:
+        """
+        The rows of `data` in the order of the groups, then one value for all the padding. A column
+        that is split again and again is kept this way, `lay_out` reads it from start to end.
+        """
+        if data.dtype in {torch.int8, torch.int16, torch.int32, torch.int64}:
             print(data)
             raise ValueError("tensor cannot be any type of int, recommended to use float32")
-        if ret.dtype == torch.bool:
-            ret.masked_fill_(self._padding_mask, False)
-        else:
-            ret.masked_fill_(self._padding_mask, np.nan)
+        ret = data.new_empty(len(self._order) + 1)
+        torch.index_select(data, 0, self._order, out=ret[:-1])
+        ret[-1] = False if data.dtype == torch.bool else np.nan
         return ret
 
-    def revert(self, split_data: torch.Tensor, dbg_str="None") -> torch.Tensor:
+    def lay_out(self, sorted_data: torch.Tensor) -> torch.Tensor:
+        """The grid of what `sort` returned."""
+        return sorted_data.index_select(0, self._positions.view(-1)).view(self._data_shape)
+
+    def split(self, data: torch.Tensor) -> torch.Tensor:
+        return self.lay_out(self.sort(data))
+
+    def cells(self, rows: torch.Tensor) -> torch.Tensor:
+        """Where these rows are in the grid, as numbers into the flattened one."""
+        return self._inverse_indices.index_select(0, rows)
+
+    def rows(self, cells: torch.Tensor) -> torch.Tensor:
+        """The rows in these cells of the flattened grid."""
+        return self._order.index_select(0, self._positions.view(-1).index_select(0, cells))
+
+    def revert(self, split_data: torch.Tensor, dbg_str="None", cells=None) -> torch.Tensor:
+        """The grid in the order of the rows, only the rows of `cells` if there are any."""
         if tuple(split_data.shape) != self._data_shape:
             if tuple(split_data.shape[:2]) == self._data_shape[:2]:
                 raise ValueError(
@@ -92,10 +92,11 @@ class ParallelGroupBy:
                     f"The return data shape{tuple(split_data.shape)} of Factor `{dbg_str}` "
                     f"must same as input{self._data_shape}."
                 )
-        return torch.take(split_data, self._inverse_indices)
+        cells = self._inverse_indices if cells is None else cells
+        return split_data.reshape(-1).index_select(0, cells)
 
     def create(self, dtype, values, nan_fill=np.nan):
-        ret = self._sorted_indices.new_full(self._sorted_indices.shape, values, dtype=dtype)
+        ret = torch.full(self._data_shape, values, dtype=dtype, device=self._order.device)
         ret.masked_fill_(self._padding_mask, nan_fill)
         return ret
 
@@ -109,11 +110,21 @@ class DummyParallelGroupBy:
     def padding_mask(self):
         return self._padding_mask
 
-    def split(self, data: torch.Tensor) -> torch.Tensor:
-        return data.unsqueeze(self.dim)
+    def sort(self, data: torch.Tensor) -> torch.Tensor:
+        return data
 
-    def revert(self, split_data: torch.Tensor, dbg_str="None") -> torch.Tensor:
-        return split_data.squeeze()
+    def lay_out(self, sorted_data: torch.Tensor) -> torch.Tensor:
+        return sorted_data.unsqueeze(self.dim)
+
+    def split(self, data: torch.Tensor) -> torch.Tensor:
+        return self.lay_out(data)
+
+    def cells(self, rows: torch.Tensor) -> torch.Tensor:
+        return rows
+
+    def revert(self, split_data: torch.Tensor, dbg_str="None", cells=None) -> torch.Tensor:
+        data = torch.atleast_1d(split_data.squeeze())  # or a single row has no dimension left
+        return data if cells is None else data[cells]
 
     def create(self, dtype, values, nan_fill=np.nan):
         ret = torch.full(

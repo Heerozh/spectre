@@ -31,6 +31,7 @@ from ..parallel import (
 from .basic import MA
 from .engine import OHLCV
 from .factor import CrossSectionFactor, CustomFactor, _scale_of
+from .mask import on_valid_slots
 
 
 class StandardDeviation(CustomFactor):
@@ -47,6 +48,7 @@ class XSStandardDeviation(CrossSectionFactor):
     inputs = [OHLCV.close]
     ddof = 0
 
+    @on_valid_slots("group")
     def compute(self, data):
         return nanstd(data, ddof=self.ddof).unsqueeze(-1).expand(data.shape[0], data.shape[1])
 
@@ -236,6 +238,7 @@ class XSMaxCorrCoef(CrossSectionFactor):
     Returns the maximum correlation coefficient for each x to others
     """
 
+    @on_valid_slots("group")
     def compute(self, *xs):
         dates, assets = xs[0].shape
         # the diagonal stays NaN, a factor is not one of the others
@@ -254,6 +257,7 @@ class InformationCoefficient(CrossSectionFactor):
     def __init__(self, x, y, mask=None, weight=None):
         super().__init__(win=1, inputs=[x, y, weight], mask=mask)
 
+    @on_valid_slots("group")
     def compute(self, x, y, weight):
         if weight is None:
             ic = pearsonr(x, y, dim=1, ddof=1)
@@ -315,6 +319,7 @@ class RankWeightedInformationCoefficient(InformationCoefficient):
         super().__init__(x, y, mask=mask)
         self.alpha = np.exp(np.log(0.5) / half_life)
 
+    @on_valid_slots("group")
     def compute(self, x, y, weight):
         rank = rankdata(y.masked_fill(torch.isnan(x), np.nan), ascending=False)
         # ranks are float32, and pow rounds them differently on cpu and cuda
@@ -396,6 +401,7 @@ class CrossSectionR2(CrossSectionFactor):
         super().__init__(win=1, inputs=[y, y_pred], mask=mask)
         self.total_r2 = total_r2
 
+    @on_valid_slots("group")
     def compute(self, y, y_pred):
         mask = torch.isnan(y_pred) | torch.isnan(y)
         ss_err = unmasked_sum((y - y_pred) ** 2, mask, dim=1)

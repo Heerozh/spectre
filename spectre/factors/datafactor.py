@@ -38,10 +38,7 @@ class ColumnDataFactor(BaseFactor):
     def pre_compute_(self, engine, start, end) -> None:
         super().pre_compute_(engine, start, end)
         if self._data is None:
-            self._data = engine.column_to_tensor_(self.inputs[0])
-            if self.dtype is not None:
-                self._data = self._data.to(self.dtype)
-            self._data = engine.group_by_(self._data, self.groupby)
+            self._data = engine.column_to_group_(self.inputs[0], self.groupby, self.dtype)
             if len(self.inputs) > 1 and self.inputs[1] in engine.dataframe_:
                 multipliers = engine.column_to_multipliers_(self.inputs[1], self.groupby)
                 if self.dtype is not None:

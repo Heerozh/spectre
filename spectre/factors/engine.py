@@ -14,12 +14,14 @@ import numpy as np
 import pandas as pd
 import torch
 
+from ..config import Global
 from ..data import DataLoader
 from ..parallel import DummyParallelGroupBy, ParallelGroupBy, pad_2d
 from ..plotting import plot_chart, plot_quantile_and_cumulative_returns
 from .datafactor import AdjustedColumnDataFactor, ColumnDataFactor
 from .factor import BaseFactor, CustomFactor
 from .filter import FilterFactor, StaticAssets
+from .mask import ComputedMask, KeptFilter
 
 
 class NoBarError(ValueError):
@@ -56,24 +58,39 @@ class FactorEngine:
     def cache_hash(self):
         return self._cache_hash
 
-    def column_to_tensor_(self, data_column) -> torch.Tensor:
-        # cache data with column prevent double copying
-        if data_column in self._column_cache:
-            return self._column_cache[data_column]
-
+    def _upload_column(self, data_column: str) -> torch.Tensor:
         values = self._dataframe[data_column].to_numpy()
         if not values.flags.writeable:
             # Copy-on-Write of pandas 3 returns read-only array, which torch doesn't support
             values = values.copy()
-        data = torch.from_numpy(values).to(self._device, non_blocking=True)
-        self._column_cache[data_column] = data
-        return data
+        return torch.from_numpy(values).to(self._device, non_blocking=True)
+
+    def column_to_tensor_(self, data_column) -> torch.Tensor:
+        # cache data with column prevent double copying
+        if data_column not in self._column_cache:
+            self._column_cache[data_column] = self._upload_column(data_column)
+        return self._column_cache[data_column]
+
+    def column_to_group_(self, data_column: str, group: str, dtype=None) -> torch.Tensor:
+        """
+        The column in the layout of `group`. Every run reads it again, so it's kept in the order of
+        the group, which is the fastest to lay out. The grid itself would take twice the memory.
+        """
+        if isinstance(group, torch.Tensor):
+            data = self.column_to_tensor_(data_column)
+            return self.group_by_(data if dtype is None else data.to(dtype), group)
+        key = ("sorted", data_column, group, dtype)
+        if key not in self._column_cache:
+            data = self._upload_column(data_column)
+            data = data if dtype is None else data.to(dtype)
+            self._column_cache[key] = self._groups[group].sort(data)
+        return self._groups[group].lay_out(self._column_cache[key])
 
     def column_to_multipliers_(self, data_column: str, group: str) -> torch.Tensor:
         """One tensor for all factors of a column, so its identity tells that they are one scale."""
-        key = (data_column, group)
+        key = ("multipliers", data_column, group)
         if key not in self._column_cache:
-            data = self.group_by_(self.column_to_tensor_(data_column), group)
+            data = self.group_by_(self._upload_column(data_column), group)
             # The rows added by align_by_time have no multiplier. Give them what the loader would
             # have: the one of the bar before them, or of the first bar of the asset.
             self._column_cache[key] = pad_2d(pad_2d(data).flip(1)).flip(1)
@@ -157,6 +174,10 @@ class FactorEngine:
         else:
             raise ValueError("Invalid data type, should be tensor or series.")
 
+    def regroup_(self, data: torch.Tensor, group: str, to_group: str, name: str) -> torch.Tensor:
+        """From the layout of one group to the one of another."""
+        return self.group_by_(self.revert_(data, group, name), to_group)
+
     def finish_stream_(self) -> None:
         """
         Waits for the current stream. The streams of the factors only wait for each other, so this
@@ -164,6 +185,17 @@ class FactorEngine:
         """
         if self._enable_stream and self._device.type == "cuda":
             torch.cuda.current_stream().synchronize()
+
+    def mask_(self, factor: BaseFactor, stream: torch.cuda.Stream | None) -> ComputedMask:
+        """The result of a mask. The one of the filter is there before any factor is computed."""
+        if factor is not self._filter:
+            return ComputedMask(self, factor.compute_(stream), factor.groupby)
+        if self._kept_filter is None:
+            raise ValueError(
+                "The filter needs itself: possible circular reference! "
+                'Do not set_mask="universe" in global filter.'
+            )
+        return self._kept_filter
 
     def get_group_padding_mask(self, group: str) -> torch.Tensor:
         if isinstance(group, torch.Tensor):
@@ -224,6 +256,7 @@ class FactorEngine:
         # the groups are gone, so if this fails on the way, the cached range has to go with them
         self._groups = dict()
         self._last_loaded = [None, None, None]
+        self._kept_filter = None
 
         # Get data
         df = self._loader.load(start, end, backwards).copy()
@@ -309,12 +342,27 @@ class FactorEngine:
             self._last_loaded = [start, end, backwards]
         return True
 
-    def _compute_and_revert(self, f: BaseFactor, name) -> torch.Tensor:
-        stream = None
+    def _run_stream(self) -> torch.cuda.Stream | None:
         if self._device.type == "cuda" and self._enable_stream:
-            stream = torch.cuda.current_stream()
-        data = f.compute_(stream)
-        return self._groups[f.groupby].revert(data, name)
+            return torch.cuda.current_stream()
+        return None
+
+    def _compute_and_revert(self, f: BaseFactor, name) -> torch.Tensor:
+        """The values of the rows, only of the ones that the filter keeps."""
+        data = f.compute_(self._run_stream())
+        cells = None if self._kept_filter is None else self._kept_filter.cells(f.groupby)
+        return self._groups[f.groupby].revert(data, name, cells)
+
+    def _compute_filter(self, shifted: BaseFactor, key: tuple) -> KeptFilter:
+        """`shifted` is the filter, or its delay. Masks use the filter itself, they are delayed
+        with their factor."""
+        mask = self._filter.compute_(self._run_stream())
+        rows = self._groups[self._filter.groupby].revert(mask, "filter")
+        if shifted is not self._filter:
+            rows = shifted.compute_(self._run_stream())
+            rows = self._groups[shifted.groupby].revert(rows, "filter")
+        selected = rows.nonzero()[:, 0]
+        return KeptFilter(self, mask, self._filter.groupby, selected, key)
 
     # public:
 
@@ -335,6 +383,7 @@ class FactorEngine:
         self._first_complete_date = 0
         self._incomplete_rows = {}
         self._added_rows = None
+        self._kept_filter = None
         self._history_cut = False
         self.max_backwards = np.inf
 
@@ -400,6 +449,7 @@ class FactorEngine:
             print("Cache clean due to the StaticAssets filter changed.")
             self.empty_cache()
         self._filter = factor
+        self._kept_filter = None
 
     def get_filter(self):
         return self._filter
@@ -425,6 +475,7 @@ class FactorEngine:
         self._first_complete_date = 0
         self._incomplete_rows = {}
         self._added_rows = None
+        self._kept_filter = None
 
     def remove_all_factors(self) -> None:
         self._factors = {}
@@ -471,6 +522,7 @@ class FactorEngine:
                     random = np.abs(random) * 1000
                 self._dataframe.loc[mid_right:, col] = random.astype(dtype)
             self._column_cache = {}
+            self._kept_filter = None
             # hack to disable reload _dataframe, `end` can't be None for that
             end = dt_index[-1]
             self._last_loaded = [start, end, np.inf]
@@ -503,6 +555,10 @@ class FactorEngine:
             CustomFactor._universe_backwards = 0
 
     def _run(self, start, end, delay_factor):
+        """
+        :return: the values of each factor, the numbers of their rows if there is a filter, as a
+            `KeptFilter`, and if anything is delayed.
+        """
         if len(self._factors) == 0:
             raise ValueError("Please add at least one factor to engine, then run again.")
 
@@ -545,45 +601,49 @@ class FactorEngine:
         # copy data to tensor, if any data copied, return True
         force_cleanup = self._prepare_tensor(start, end, max_backwards, delayed)
 
+        # The filter only has to be computed if anything it depends on is not as in the last run.
+        # Besides the rows and its graph, that is its delay, and what `incomplete_rows_` reads.
+        key = (self._cache_hash, self._history_cut, filter_ is not self._filter, Global.float_type)
+        kept = self._kept_filter
+        if kept is not None and (not filter_ or not kept.is_result_of(self._filter, key)):
+            self._kept_filter = None
+        to_compute = [filter_] if filter_ and self._kept_filter is None else []
+
         # clean up before start, and if _prepare_tensor returns new data,
         # then force clean up any caches in sub factors
         # For heavily nested factors, iterate factor tree will very slow, so here we try not to
         # clean up new factors.
-        if filter_:
-            filter_.clean_up_(force_cleanup)
-        for f in factors.values():
+        for f in (*to_compute, *factors.values()):
             f.clean_up_(force_cleanup)
 
         try:
             # some pre-work
-            if filter_:
-                filter_.pre_compute_(self, start, end)
-            for f in factors.values():
+            for f in (*to_compute, *factors.values()):
                 # print(_)
                 f.pre_compute_(self, start, end)
+            if to_compute and filter_ is not self._filter:
+                # it's read by its delay, and for the masks
+                self._filter.pre_compute_(self, start, end)
             self.finish_stream_()
 
-            # schedule possible gpu work first
+            if to_compute:
+                self._kept_filter = self._compute_filter(filter_, key)
             results = {col: self._compute_and_revert(fct, col) for col, fct in factors.items()}
-            shifted_mask = None
-            if filter_:
-                shifted_mask = self._compute_and_revert(filter_, "filter")
         except BaseException:
             # Reset reference counts and cached data, otherwise the factors (some of them are
             # shared, like OHLCV) will use the stale data next time.
-            if filter_:
-                filter_.clean_up_(force=True)
-            for f in factors.values():
+            self._kept_filter = None
+            for f in (*to_compute, *factors.values()):
                 f.clean_up_(force=True)
             raise
 
         # do clean up again
-        if filter_:
-            filter_.clean_up_()
-        for f in factors.values():
+        for f in (*to_compute, *factors.values()):
             f.clean_up_()
+        if to_compute:
+            self._kept_filter.remember(self._filter)
 
-        return results, shifted_mask, delayed
+        return results, self._kept_filter, delayed
 
     @staticmethod
     def _first_bar_of_delayed_run(dates: pd.DatetimeIndex, start: pd.Timestamp) -> pd.Timestamp:
@@ -602,15 +662,14 @@ class FactorEngine:
         """
         start, end = self._to_utc(start), self._to_utc(end)
 
-        results, shifted_mask, delayed = self._run(start, end, delay_factor)
+        results, kept, delayed = self._run(start, end, delay_factor)
         # do cpu work and synchronize will automatically done by torch
-        ret = pd.DataFrame(index=self._dataframe.index.copy())
+        index = self._dataframe.index.copy()
+        ret = pd.DataFrame(index=index if kept is None else index[kept.selected_on_cpu])
         # pandas will rise DataFrame is highly fragmented on this, no sense.
         with warnings.catch_warnings():
             warnings.simplefilter(action="ignore", category=pd.errors.PerformanceWarning)
             ret = ret.assign(**{col: t.cpu().numpy() for col, t in results.items()})
-        if shifted_mask is not None:
-            ret = ret[shifted_mask.cpu().numpy()]
 
         # if any factors delayed, return df also should be delayed
         if delayed:
@@ -631,27 +690,24 @@ class FactorEngine:
         """
         start, end = self._to_utc(start), self._to_utc(end)
 
-        results, shifted_mask, delayed = self._run(start, end, delay_factor)
+        results, kept, delayed = self._run(start, end, delay_factor)
 
         if delayed:  # if any factors delayed, return df also should be delayed
             start = self._first_bar_of_delayed_run(self._dataframe.index.levels[0], start)
 
         index = self._dataframe_index[0]
-        start_ind = index.searchsorted(start)
+        first = index.searchsorted(start)
 
-        if start_ind >= len(index):
+        if first >= len(index):
             raise NoBarError("There is no data between start and end.")
-        if shifted_mask is not None:
-            shifted_mask = shifted_mask[start_ind:]
-            results = {k: v[start_ind:][shifted_mask] for k, v in results.items()}
-        else:
-            results = {k: v[start_ind:] for k, v in results.items()}
+        if kept is not None:
+            # the results only have the selected rows
+            first = kept.selected_on_cpu.searchsorted(first)
+        results = {k: v[first:] for k, v in results.items()}
 
         if return_index:
-            index = index[start_ind:]
-            if shifted_mask is not None:
-                index = index[shifted_mask.cpu().numpy()]
-            return results, index
+            index = index if kept is None else index[kept.selected_on_cpu]
+            return results, index[first:]
         else:
             return results
 

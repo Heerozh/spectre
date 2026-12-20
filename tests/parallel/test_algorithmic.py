@@ -59,6 +59,46 @@ def test_groupby_revert_shape_mismatch():
         groupby.revert(torch.zeros(2, 2, 3), "test")
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bool])
+def test_groupby_same_as_pandas(device, dtype):
+    rng = np.random.default_rng(0)
+    keys = rng.choice([0, 2, 3, 7, 7, 7], 200)  # not all numbers, and not the same sizes
+    x = torch.tensor(rng.random(200) - 0.5, device=device)
+    x = x > 0 if dtype == torch.bool else x.to(dtype)
+    groupby = parallel.ParallelGroupBy(torch.tensor(keys, device=device))
+
+    grid = groupby.split(x)
+    groups = [group.tolist() for _, group in pd.Series(x.tolist()).groupby(keys)]
+    width = max(map(len, groups))
+    padding = False if dtype == torch.bool else np.nan
+    assert grid.dtype == dtype
+    assert_array_equal(grid.cpu(), [group + [padding] * (width - len(group)) for group in groups])
+    sizes = np.array([len(group) for group in groups])
+    assert_array_equal(groupby.padding_mask.cpu(), np.arange(width) >= sizes[:, None])
+    # the engine keeps a column sorted
+    assert_array_equal(groupby.lay_out(groupby.sort(x)).cpu(), grid.cpu())
+
+    assert torch.equal(groupby.revert(grid), x)
+    rows = torch.tensor(rng.permutation(200)[:50], device=device)
+    cells = groupby.cells(rows)
+    assert torch.equal(groupby.revert(grid, cells=cells), x[rows])
+    assert_array_equal(groupby.rows(cells).cpu(), rows.cpu())
+
+
+def test_groupby_of_a_single_asset(device):
+    """Each row is a date of its own, so nothing has to be sorted."""
+    x = torch.tensor([1.0, 2.0, 3.0], device=device)
+    groupby = parallel.DummyParallelGroupBy(x.shape, device)
+    grid = groupby.split(x)
+    assert grid.shape == groupby.padding_mask.shape == (3, 1)
+    assert torch.equal(groupby.revert(grid), x)
+    cells = groupby.cells(torch.tensor([0, 2], device=device))
+    assert torch.equal(groupby.revert(grid, cells=cells), x[[0, 2]])
+    # a live run can have only one row
+    one = parallel.DummyParallelGroupBy((1,), device)
+    assert torch.equal(one.revert(one.split(x[:1])), x[:1])
+
+
 # ------------------------------------ rolling ------------------------------------
 
 PRICES = [[164.0000, 163.7100, 158.6100, 145.230], [104.6100, 104.4200, 101.3000, 102.280]]

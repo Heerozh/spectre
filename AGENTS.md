@@ -94,11 +94,13 @@ and factors.
    It skips the reload if the same range is already loaded with enough history. `load` counts
    `backwards` in each asset's own bars, so an asset with gaps reaches back further than the dates.
 3. `pre_compute_` walks the graph, binding the engine, counting references and moving data columns
-   to tensors.
-4. `CustomFactor.compute_` evaluates the graph recursively, keeping each result until its last
+   to tensors. The engine keeps a column on the device in the order of the group that reads it.
+4. The filter is computed before all factors, because `mask='universe'` and the output need it. The
+   engine keeps the result for the next run, see `KeptFilter` in `factors/mask.py`.
+5. `CustomFactor.compute_` evaluates the graph recursively, keeping each result until its last
    consumer has read it (`_ref_count`). `_format_input` regroups each input to this factor's
    `groupby`, NaN-fills it by `mask`, and wraps it in `Rolling` if `win > 1`.
-5. Results are reverted to row order, the filter drops rows, and the output is trimmed to `start`,
+6. The results are read in row order, only the rows that the filter keeps, and trimmed to `start`,
    or to the bar after `start` if anything was delayed, the filter included.
 
 ### What `compute()` receives
@@ -114,6 +116,9 @@ rows into padded 2D tensors, using NaN or `False` for padding:
 - `win > 1` gives a `Rolling`, whose `.values` is `[asset, bar, win]`. Reading `.values` unfolds the
   windows, the named statistics don't need them. Inputs that are not factors are passed through
   unchanged.
+- A `compute` marked with `on_valid_slots` gives up the full grid: if a mask leaves at most half of
+  the slots of every group, it gets only those, packed to the left. Mark it if the result doesn't
+  depend on the other slots, as for a rank or a mean. A subclass with its own `compute` isn't marked.
 - All shapes include the history loaded before `start`, not only the requested range.
 - A factor can return `[asset, bar, n]` for multiple outputs. Select one with `factor[i]` before
   adding it to the engine or rolling it.
@@ -208,6 +213,10 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   computed, so `close.rank()` still ranks all assets. Pass `mask=` to NaN-fill inputs instead. The
   string mask `'universe'` resolves to the engine's filter. `StaticAssets` is the exception: it
   pre-screens the loaded data.
+- **The result of the filter outlives a run.** It is computed again if the rows, the delay, or the
+  graph of the filter changed, or after an error. `_graph_state` compares the attributes of all its
+  factors and of their classes, but it doesn't look into tensors, arrays and other objects. If a run
+  sets a new attribute on factors, add it to `_RUN_STATE`, or no result is ever used twice.
 - **A filter is cast to float where it calculates.** The arithmetic operators and the helpers go
   through `_numeric()`, because a bool group is padded with `False`, which a kernel can't tell from
   a real `False`, and bool Rolling heads are `True`. So the kernels refuse bool in `nanmean`,
@@ -221,7 +230,7 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   `pre_compute_` or `clean_up_` must call `super()`.
 - **Streams don't wait for the main one.** With `enable_stream` each factor runs on its own stream,
   and waits for the streams of its inputs only. Call `engine.finish_stream_()` after computing
-  anything else that factors read, like a column.
+  anything else that factors read, like a column or the mask of the filter.
 - **Tensors must be float or bool.** `ParallelGroupBy.split` raises on integers. The engine's
   default float type is `Global.float_type` in `spectre/config.py`.
 
