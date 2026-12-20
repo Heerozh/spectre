@@ -54,7 +54,7 @@ class ColumnDataFactor(BaseFactor):
         self._scale = None
         self._clean_required = False
 
-    def compute_(self, stream: torch.cuda.Stream | None) -> torch.Tensor:
+    def compute_(self) -> torch.Tensor:
         return self._data
 
     def compute(self, *inputs: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -114,7 +114,7 @@ class AssetClassifierDataFactor(BaseFactor):
         super().clean_up_(force)
         self._data = None
 
-    def compute_(self, stream: torch.cuda.Stream | None) -> torch.Tensor:
+    def compute_(self) -> torch.Tensor:
         return self._data
 
     def compute(self, *inputs: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -240,7 +240,7 @@ class DatetimeDataFactor(BaseFactor):
         self._data = None
         self._clean_required = False
 
-    def compute_(self, stream: torch.cuda.Stream | None) -> torch.Tensor:
+    def compute_(self) -> torch.Tensor:
         return self._data
 
     def compute(self, *inputs: Sequence[torch.Tensor]) -> torch.Tensor:

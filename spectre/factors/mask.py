@@ -100,7 +100,6 @@ class ComputedMask:
             return compute(group)
         if group not in results:
             results[group] = compute(group)
-            self._engine.finish_stream_()
         return results[group]
 
     def _regroup(self, group):
@@ -155,7 +154,6 @@ _RUN_STATE = {
     "_aligned_hash",
     "_cache",
     "_cache_hash",
-    "_cache_stream",
     "_clean_required",
     "_computing_on_cpu",
     "_data",

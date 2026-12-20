@@ -161,9 +161,6 @@ factors.BBANDS(win=5).normalized().rank().zscore().show_graph()
 
 The thickness of the line represents the length of the Rolling Window, kind of like "bandwidth".
 
-If `engine.to_cuda(enable_stream=True)`, the calculation of the branches will be performed
-simultaneously, but the VRAM usage will increase proportionally.
-
 ### Compatible with alphalens
 
 The return value of `full_run` is compatible with `alphalens`:
@@ -624,12 +621,9 @@ Remove global filter, and all factors.
 
 ### FactorEngine.to_cuda
 
-`engine.to_cuda(enable_stream=False)`
+`engine.to_cuda(gpu_id=0)`
 
 Switch to GPU mode.
-
-Set enable_stream to True allows pipeline branches to calculation simultaneously.
-However, this will lead to more VRAM usage and may also affect performance.
 
 ### FactorEngine.to_cpu
 

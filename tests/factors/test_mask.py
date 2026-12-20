@@ -58,10 +58,10 @@ def panel():
     return df[alive.ravel()]
 
 
-def make_engine(panel, device, filter_=None, **settings):
+def make_engine(panel, device, filter_=None):
     engine = factors.FactorEngine(spectre.data.MemoryLoader(panel, ohlcv=OHLCV))
     if device == "cuda":
-        engine.to_cuda(**settings)
+        engine.to_cuda()
     engine.set_filter(filter_)
     return engine
 
@@ -316,13 +316,10 @@ def fresh_run(engine, factor, **kwargs):
     return result
 
 
-@pytest.mark.parametrize("enable_stream", [False, pytest.param(True, marks=pytest.mark.cuda)])
-def test_filter_is_computed_once(panel, device, enable_stream):
+def test_filter_is_computed_once(panel, device):
     """For all runs on the same rows, whatever reads it."""
-    if enable_stream and device == "cpu":
-        pytest.skip("only cuda has streams")
     filter_ = Highest()
-    engine = make_engine(panel, device, filter_, enable_stream=enable_stream)
+    engine = make_engine(panel, device, filter_)
     for factor in (
         factors.MA(5, inputs=[value.demean(mask="universe")]),  # loads the rows for all of them
         close,
@@ -475,12 +472,9 @@ class Failing(factors.CustomFactor):
         raise ZeroDivisionError
 
 
-@pytest.mark.parametrize("enable_stream", [False, pytest.param(True, marks=pytest.mark.cuda)])
-def test_nothing_is_kept_after_an_error(panel, device, enable_stream):
-    if enable_stream and device == "cpu":
-        pytest.skip("only cuda has streams")
+def test_nothing_is_kept_after_an_error(panel, device):
     filter_ = Highest()
-    engine = make_engine(panel, device, filter_, enable_stream=enable_stream)
+    engine = make_engine(panel, device, filter_)
     factor = value.rank(mask="universe")
     for good_run_before in (False, True):
         if good_run_before:

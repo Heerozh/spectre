@@ -468,7 +468,7 @@ class BaseFactor:
     def clean_up_(self, force=False) -> None:
         self._engine = None
 
-    def compute_(self, stream: torch.cuda.Stream | None) -> torch.Tensor:
+    def compute_(self) -> torch.Tensor:
         raise NotImplementedError("abstractmethod")
 
     def __init__(self) -> None:
@@ -499,7 +499,6 @@ class CustomFactor(BaseFactor):
     # internal member variables
     _cache = None
     _ref_count = 0
-    _cache_stream = None
     _mask = None
     _mask_out = None
     _force_delay = None
@@ -685,7 +684,6 @@ class CustomFactor(BaseFactor):
 
         if not self._keep_cache or force:
             self._cache = None
-            self._cache_stream = None
         self._ref_count = 0
         self._scale = None
         self._mask_out = None  # `compute` can fail before it's cleared
@@ -731,7 +729,6 @@ class CustomFactor(BaseFactor):
                 "due to engine changes."
             )
             self._cache = None
-            self._cache_stream = None
 
         super().pre_compute_(engine, start, end)
         self._clean_required = True
@@ -794,7 +791,7 @@ class CustomFactor(BaseFactor):
             ret = Rolling(ret, self.win, multipliers, self._rolling_fill)
         return ret
 
-    def compute_(self, down_stream: torch.cuda.Stream | None) -> torch.Tensor:
+    def compute_(self) -> torch.Tensor:
         # return cached result
         self._ref_count -= 1
         if self._ref_count < 0:
@@ -805,39 +802,23 @@ class CustomFactor(BaseFactor):
                 "but did not call super() method."
             )
         if self._cache is not None:
-            if down_stream:
-                down_stream.wait_event(self._cache_stream.record_event())
             ret = self._cache
             if self._ref_count == 0:
                 self._cache = None
-                self._cache_stream = None
             return ret
-
-        # create self stream
-        self_stream = None
-        if down_stream:
-            self_stream = torch.cuda.Stream(device=down_stream.device)
-            if self._ref_count > 0:
-                self._cache_stream = self_stream
 
         # Calculate mask
         mask = None
         mask_factor = self._get_mask_factor()
         if mask_factor is not None:
-            mask = self._engine.mask_(mask_factor, self_stream)
+            mask = self._engine.mask_(mask_factor)
         # Calculate inputs
         inputs = list(self.inputs or ())
         for i, upstream in enumerate(inputs):
             if isinstance(upstream, BaseFactor):
-                inputs[i] = upstream.compute_(self_stream)
+                inputs[i] = upstream.compute_()
 
-        if self_stream:
-            with torch.cuda.stream(self_stream):
-                out = self._compute_masked(inputs, mask_factor, mask)
-            down_stream.wait_event(self_stream.record_event())
-        else:
-            out = self._compute_masked(inputs, mask_factor, mask, retry_on_cpu=True)
-
+        out = self._compute_masked(inputs, mask_factor, mask)
         if self._ref_count > 0:
             self._cache = out
         return out
@@ -854,11 +835,7 @@ class CustomFactor(BaseFactor):
         return mask.slots(self.groupby)
 
     def _compute_masked(
-        self,
-        inputs: list,
-        mask_factor: BaseFactor | None,
-        mask: ComputedMask | None,
-        retry_on_cpu=False,
+        self, inputs: list, mask_factor: BaseFactor | None, mask: ComputedMask | None
     ) -> torch.Tensor:
         """`compute` with the results of the `inputs`, in the layout of this factor."""
         slots = self._find_slots(inputs, mask)
@@ -872,7 +849,7 @@ class CustomFactor(BaseFactor):
         try:
             out = self.compute(*inputs)
         except RuntimeError as e:
-            if not (retry_on_cpu and "CUDA out of memory" in repr(e)):
+            if "CUDA out of memory" not in repr(e):
                 raise
             out = self._compute_on_cpu(inputs)
         self._mask_out = None
