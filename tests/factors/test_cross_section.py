@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -486,6 +488,9 @@ COLUMN_GROUP_HELPERS = {
     "xs_sum": lambda f, g: f.xs_sum(groupby=g),
     "quantile": lambda f, g: f.quantile(2, mask=f > 0, groupby=g),
     "mad_clamp": lambda f, g: f.mad_clamp(3, groupby=g),
+    "rank": lambda f, g: f.rank(groupby=g),
+    "to_weight": lambda f, g: f.to_weight(groupby=g),
+    "winsorizing": lambda f, g: f.winsorizing(0.3, groupby=g),
 }
 each_group_helper = pytest.mark.parametrize("helper", COLUMN_GROUP_HELPERS)
 
@@ -658,17 +663,20 @@ def test_group_column_of_any_type_with_align_by_time(device, column):
 
 
 @pytest.mark.parametrize("align_by_time", [False, True], ids=["as_loaded", "aligned"])
-def test_a_real_nan_in_a_group_column_raises(dirty_panel, device, align_by_time):
-    """It would pool the assets of that row. An added row has none, this one has data."""
+def test_a_real_nan_in_a_group_column_is_no_group(dirty_panel, device, align_by_time):
+    """Not one for all of them, that would pool unrelated assets. An added row gets its sector."""
     panel = dirty_panel.astype({"sector": float})
     panel.loc[(DIRTY_DATES[10], "FULL"), "sector"] = nan
     engine = factors.FactorEngine(spectre.data.MemoryLoader(panel, DIRTY_OHLCV, DIRTY_ADJUSTMENTS))
     if device == "cuda":
         engine.to_cuda()
     engine.align_by_time = align_by_time
-    engine.add(close.demean(groupby="sector"), "test")
-    with pytest.raises(AssertionError, match="sector"):
-        engine.run(DIRTY_DATES[5], DIRTY_DATES[-1])
+    engine.add(open_price.demean(groupby="sector"), "test")
+    result = engine.run(DIRTY_DATES[5], DIRTY_DATES[-1]).test
+    groups = panel.open.groupby([panel.index.get_level_values("date"), panel.sector])
+    expected = (panel.open - groups.transform("mean")).reindex(result.index)
+    assert np.isnan(result.loc[(DIRTY_DATES[10], "FULL")])
+    assert_allclose(result, expected, rtol=1e-6, atol=1e-9)
 
 
 def test_demean_by_a_text_column(device):
@@ -1170,3 +1178,167 @@ def test_demean_of_to_weight(dirty_engine, dirty_panel):
     expected = weight - weight.groupby(level="date").transform("mean")
     result = run_dirty(dirty_engine, close.to_weight(demean=False).demean())
     assert_allclose(result, expected, rtol=1e-6, atol=1e-9)
+
+
+# ------------------------------ rows without a group ------------------------------
+
+
+@pytest.fixture(params=GROUP_COLUMNS)
+def holes_panel(request):
+    """`group_panel` with missing groups in a column of each kind, on one date all of them."""
+    df = group_panel().rename(columns={request.param: "sector"})
+    missing = np.random.default_rng(2).random(len(df)) < 0.2
+    missing |= df.index.get_level_values("date") == GROUP_DATES[30]
+    df["sector"] = df.sector.astype("str" if request.param == "text" else df.sector.dtype)
+    df["sector"] = df.sector.mask(missing)
+    df["mask"] = (np.random.default_rng(3).random(len(df)) < 0.8).astype(float)
+    return df
+
+
+def run_on(panel, device, factor, filter_=None, start=5, end=-1):
+    ohlcv = ["open", "high", "low", "close", "volume"]
+    engine = factors.FactorEngine(spectre.data.MemoryLoader(panel, ohlcv, None))
+    if device == "cuda":
+        engine.to_cuda()
+    engine.set_filter(filter_)
+    engine.add(factor, "test")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return engine.run(GROUP_DATES[start], GROUP_DATES[end], delay_factor=False).test
+
+
+mask_column = factors.ColumnDataFactor(("mask",), should_delay=False) > 0
+
+
+@pytest.mark.parametrize("mask", [None, mask_column], ids=["all", "mask"])
+def test_rows_without_a_group_are_missing(holes_panel, device, mask):
+    """Like `groupby` of pandas, which leaves them out."""
+    result = run_on(holes_panel, device, close.demean(groupby="sector", mask=mask))
+    data = holes_panel.close
+    if mask is not None:
+        data = data.where(holes_panel["mask"] > 0)
+    dates = data.index.get_level_values("date")
+    expected = data - data.groupby([dates, holes_panel.sector], observed=True).transform("mean")
+    assert expected.isna().any() and expected.notna().any()
+    assert_allclose(result, expected.loc[GROUP_DATES[5] :], atol=1e-9)
+    assert result.loc[GROUP_DATES[30]].isna().all()
+
+
+@each_group_helper
+def test_helpers_leave_out_rows_without_a_group(holes_panel, device, helper):
+    """The others get what they would get without those rows."""
+    result = run_on(holes_panel, device, COLUMN_GROUP_HELPERS[helper](close, "sector"))
+    known = holes_panel.sector.notna()
+    without = run_on(holes_panel[known], device, COLUMN_GROUP_HELPERS[helper](close, "sector"))
+    assert result[~known.loc[result.index]].isna().all()
+    assert_array_equal(result[known.loc[result.index]], without)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda f: f.rank(),
+        lambda f: f.rank(mask=close.top(2)),
+        lambda f: f.zscore(groupby="sector"),
+        lambda f: factors.MA(3, inputs=[f]),
+    ],
+    ids=["rank", "sparse mask", "same group", "window"],
+)
+def test_rows_without_a_group_are_missing_downstream(holes_panel, device, make):
+    """The same as if the result was a column."""
+    demeaned = close.demean(groupby="sector")
+    panel = holes_panel.assign(demeaned=run_on(holes_panel, device, demeaned, start=0))
+    column = factors.ColumnDataFactor(("demeaned",))
+    assert panel.demeaned.isna().any()
+    expected = run_on(panel, device, make(column))
+    assert_allclose(run_on(holes_panel, device, make(demeaned)), expected, rtol=1e-12)
+
+
+def test_filter_by_a_group_drops_rows_without_one(holes_panel, device):
+    selected = run_on(holes_panel, device, close, close.demean(groupby="sector") > 0).index
+    assert len(selected) > 0 and holes_panel.sector.loc[selected].notna().all()
+
+
+def test_single_asset_without_a_group(holes_panel, device):
+    one = holes_panel.loc[(slice(None), ["A"]), :]
+    result = run_on(one, device, close.demean(groupby="sector"))
+    expected = one.sector.loc[GROUP_DATES[5] :]
+    assert_array_equal(result.isna(), expected.isna())
+    assert (result.dropna() == 0).all()
+
+
+# ------------------------------ ranks in a sector ------------------------------
+
+
+def wide_panel():
+    """300 assets in 8 sectors, some of them have none, and some values tie or are missing."""
+    rng = np.random.default_rng(4)
+    index = pd.MultiIndex.from_product(
+        [GROUP_DATES[:20], [f"A{i:03d}" for i in range(300)]], names=["date", "asset"]
+    )
+    df = pd.DataFrame({"open": rng.normal(size=len(index)).round(2)}, index=index)
+    df["open"] = df.open.mask(rng.random(len(df)) < 0.05)
+    for column in ("high", "low", "close", "volume"):
+        df[column] = df.open
+    sector = rng.integers(0, 9, 300).astype(float)
+    df["sector"] = np.tile(np.where(sector == 8, nan, sector), 20)
+    df["mask"] = (rng.random(len(df)) < 0.7).astype(float)
+    return df
+
+
+def run_wide(panel, device, factor):
+    return run_on(panel, device, factor, start=0, end=19)
+
+
+def in_sectors(panel, values):
+    return values.groupby([panel.index.get_level_values("date"), panel.sector])
+
+
+each_mask = pytest.mark.parametrize("mask", [None, mask_column], ids=["all", "mask"])
+
+
+@each_mask
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("method", ["average", "dense", "ordinal"])
+def test_rank_in_a_sector(device, method, normalize, ascending, mask):
+    panel = wide_panel()
+    factor = open_price.rank(ascending, mask, normalize, method, groupby="sector")
+    values = panel.open if mask is None else panel.open.where(panel["mask"] > 0)
+    expected = in_sectors(panel, values).rank(
+        "first" if method == "ordinal" else method, ascending=ascending, pct=normalize
+    )
+    assert_allclose(run_wide(panel, device, factor), expected, rtol=1e-6)
+
+
+@each_mask
+@pytest.mark.parametrize("n", [3, 0.25])
+@pytest.mark.parametrize("side", ["top", "bottom"])
+def test_top_of_a_sector(device, side, n, mask):
+    panel = wide_panel()
+    factor = getattr(open_price, side)(n, mask=mask, groupby="sector")
+    values = panel.open if mask is None else panel.open.where(panel["mask"] > 0)
+    groups = in_sectors(panel, values)
+    limit = n if n >= 1 else np.floor(groups.transform("count") * n)
+    expected = groups.rank("first", ascending=side == "bottom") <= limit
+    assert_array_equal(run_wide(panel, device, factor), expected)
+
+
+@each_mask
+@pytest.mark.parametrize(
+    "helper",
+    [lambda f, **k: f.to_weight(**k), lambda f, **k: f.winsorizing(0.1, **k)],
+    ids=["to_weight", "winsorizing"],
+)
+def test_helper_in_a_sector_is_the_one_masked_by_it(device, helper, mask):
+    panel = wide_panel()
+    result = run_wide(panel, device, helper(open_price, mask=mask, groupby="sector"))
+    assert result[panel.sector.isna()].isna().all()
+    sector = factors.ColumnDataFactor(("sector",), should_delay=False)
+    for i in range(8):
+        only = sector == float(i)
+        one = run_wide(
+            panel, device, helper(open_price, mask=only if mask is None else only & mask)
+        )
+        rows = panel.sector == i
+        assert_allclose(result[rows], one[rows], rtol=1e-6, atol=1e-7)

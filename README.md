@@ -326,8 +326,9 @@ RollingLow = MIN(win=5, inputs=[OHLCV.close])
 
 ```python
 # Standardization
-new_factor = factor.rank(mask=filter)
-# demean each date, or each group of each date if `groupby` is a column or a dict
+new_factor = factor.rank(mask=filter, groupby='date')  # groupby='sector' ranks in each sector
+# demean each date, or each group of each date if `groupby` is a column or a dict. A row without a
+# value in that column is in no group, its result is NaN.
 new_factor = factor.demean(mask=filter, groupby: 'dict or column_name'=None)
 new_factor = factor.zscore(mask=filter)
 new_factor = factor.to_weight(mask=filter, demean=True)  # return a weight that sum(abs(weight)) = 1
@@ -343,7 +344,7 @@ new_filter[n_features] = factor.one_hot()  # one-hot encoding
 new_filter = factor.ts_any(win=5)
 new_filter = factor.ts_all(win=5)
 # Rank filter
-new_filter = factor.top(n)
+new_filter = factor.top(n)  # groupby='sector' for the top n of each sector
 new_filter = factor.bottom(n)
 # Specific assets
 new_filter = StaticAssets({'AAPL', 'MSFT'})

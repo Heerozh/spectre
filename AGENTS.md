@@ -112,7 +112,8 @@ rows into padded 2D tensors, using NaN or `False` for padding:
 - `groupby = 'date'` (`CrossSectionFactor`) gives `[date, asset]`. `groupby` can also be any
   DataFrame column of any type, or several joined by commas. The helpers add `date` to a column, so
   `zscore(groupby='sector')` is each sector on each date. A column set on `factor.groupby` by hand
-  pools all loaded rows, including future ones, and so does `'asset'`.
+  pools all loaded rows, including future ones, and so does `'asset'`. A row without a value in the
+  column is in no group, its result is NaN.
 - `win > 1` gives a `Rolling`, whose `.values` is `[asset, bar, win]`. Reading `.values` unfolds the
   windows, the named statistics don't need them. Inputs that are not factors are passed through
   unchanged.

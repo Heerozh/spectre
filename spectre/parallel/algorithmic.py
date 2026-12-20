@@ -19,16 +19,22 @@ from .constants import DeviceConstant
 class ParallelGroupBy:
     """
     Fast parallel group by. Rows become a grid of [group, place in the group], the groups in the
-    order of their keys and the rows of a group in their own order.
+    order of their keys and the rows of a group in their own order. A row with a negative key is in
+    no group: nothing reads it, and its result is missing.
     """
 
     def __init__(self, keys: torch.Tensor):
-        assert keys.min() >= 0
-        n = keys.shape[0]
+        rows = len(keys)
         sorted_keys, order = torch.sort(keys, stable=True)
-        _, sizes = torch.unique_consecutive(sorted_keys, return_counts=True)
+        ungrouped = int((sorted_keys < 0).sum())
+        order = order[ungrouped:]
+        n = len(order)
+        _, sizes = torch.unique_consecutive(sorted_keys[ungrouped:], return_counts=True)
         del sorted_keys
-        groups, width = len(sizes), int(sizes.max())
+        if ungrouped > 0:
+            # one more group that is all padding, where the rows without a group have their slot
+            sizes = torch.nn.functional.pad(sizes, (0, 1))
+        groups, width = len(sizes), max(int(sizes.max()), 1)
         # int32 takes half of the memory, and the grid has to be huge to need more
         index = torch.int32 if groups * width < 2**31 else torch.int64
         places = torch.arange(width, device=keys.device)
@@ -42,7 +48,9 @@ class ParallelGroupBy:
         self._positions = (starts[:, None] + places).masked_fill_(self._padding_mask, n).to(index)
         # where each row finds its value in the grid
         cells = (~self._padding_mask).view(-1).nonzero()[:, 0]
-        self._inverse_indices = torch.empty_like(order).index_copy_(0, order, cells).to(index)
+        self._no_group = (groups - 1) * width if ungrouped > 0 else None
+        inverse = order.new_full((rows,), self._no_group or 0).index_copy_(0, order, cells)
+        self._inverse_indices = inverse.to(index)
 
     @property
     def padding_mask(self):
@@ -93,7 +101,13 @@ class ParallelGroupBy:
                     f"must same as input{self._data_shape}."
                 )
         cells = self._inverse_indices if cells is None else cells
-        return split_data.reshape(-1).index_select(0, cells)
+        data = split_data.reshape(-1).index_select(0, cells)
+        if self._no_group is not None:
+            # whatever was computed from padding, like `~x` of a filter
+            data.masked_fill_(
+                cells == self._no_group, False if data.dtype == torch.bool else np.nan
+            )
+        return data
 
     def create(self, dtype, values, nan_fill=np.nan):
         ret = torch.full(self._data_shape, values, dtype=dtype, device=self._order.device)
