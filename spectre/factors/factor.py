@@ -806,8 +806,12 @@ class CustomFactor(BaseFactor):
                     "`factor[0]`."
                 )
             # a window over another group is not a series of bars, there is no scale to follow
-            multipliers = upstream.adjustments if self.groupby == "asset" else None
-            ret = Rolling(ret, self.win, multipliers, self._rolling_fill)
+            multipliers = dates = None
+            if self.groupby == "asset":
+                multipliers = upstream.adjustments
+                if ret.dtype == torch.float64:  # only there a difference in the last bit remains
+                    dates = self._engine.dates_of_bars_()
+            ret = Rolling(ret, self.win, multipliers, self._rolling_fill, dates)
         return ret
 
     def compute_(self) -> torch.Tensor:

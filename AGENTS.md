@@ -205,9 +205,10 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   to the close it comes from, and a flat series has a spread.
 - **Rounding must not break ties.** A rank makes a difference in the last bit as large as any other.
   The statistics of whole numbers are exact, so all windows with the same share of gains tie, and
-  the correlation of a series with itself is exactly 1. But equal windows of two assets can differ
-  in the last bit in float64, because their blocks start on other bars. So a statistic of one series
-  for all assets, like a market mean, only ties in float32.
+  the correlation of a series with itself is exactly 1. The order of the additions changes the last
+  bit in float64, and it depends on where the blocks cut a window. So with `dates` the blocks of all
+  assets start on the same dates, also after a halt, and the windows of a series with one value for
+  a date tie. The engine gives them, a `Rolling` made by hand has to do it itself.
 - **Sort with `sort_nan_last`.** CUDA puts a NaN with a sign before all numbers if there are more
   than 128 values. The NaN of an invalid operation, like 0 / 0, has a sign in float64, and on a CPU
   also in float32, so a column made by numpy or pandas can bring it. A test with a few assets

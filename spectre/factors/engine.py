@@ -96,6 +96,15 @@ class FactorEngine:
             self._column_cache[key] = pad_2d(pad_2d(data).flip(1)).flip(1)
         return self._column_cache[key]
 
+    def dates_of_bars_(self) -> torch.Tensor:
+        """The number of the date of each bar, [asset, bar]. It counts on after the last bar."""
+        if "dates_of_bars" not in self._column_cache:
+            numbers = self._upload_column(self._loader.time_category).double()
+            numbers = self._groups["asset"].split(numbers)
+            bars = torch.arange(numbers.shape[1], device=self._device)
+            self._column_cache["dates_of_bars"] = (pad_2d(numbers - bars) + bars).int()
+        return self._column_cache["dates_of_bars"]
+
     def _column_to_group_codes(self, column: str) -> np.ndarray:
         """Integer codes of a column of any type, in the order of its values, -1 if missing."""
         series = self._dataframe[column]

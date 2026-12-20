@@ -519,29 +519,87 @@ def clamp_1d_(data, min_, max_):
 # The layout is [asset, place in the block, block]. The places of tails are reversed, and they have
 # no last block, because tail[:, :, i] belongs to the windows that end in block i + 1.
 #
+# The order of the additions depends on where a window is cut, and with it the last bit of a float64
+# result. Windows with the same values must not differ there, a rank would make a difference of it.
+# So if the dates of the bars are known, the blocks start on the same dates for all assets, see
+# `_DateBlocks`. In float32 the results tie without that, the sums are float64.
+#
 # All windows of a block share its sums, so they have to be in one scale. But a price changes its
 # scale with an event, and a window is in the scale of its last bar. So the blocks take the series
 # as it is, which is right for a window without an event inside. `_run_over_events` does the others.
 
 
-def _fold(x: torch.Tensor, win: int, fill: float | bool) -> torch.Tensor:
-    """[asset, bar] to blocks, the last one is filled up with `fill`."""
-    full, rest = divmod(x.shape[1], win)
-    blocks = x.new_empty((x.shape[0], win, full + (rest > 0)))
-    blocks[:, :, :full] = x[:, : full * win].unflatten(1, (full, win)).transpose(1, 2)
-    if rest:
-        blocks[:, :rest, -1] = x[:, -rest:]
-        blocks[:, rest:, -1] = fill
-    return blocks
+class _BarBlocks:
+    """Blocks of `win` bars from the first bar of each asset on."""
+
+    def __init__(self, win: int):
+        self._win = win
+
+    def parts(self, x: torch.Tensor, fill: float | bool = np.nan) -> tuple:
+        """The heads and the tails of an [asset, bar] series, `fill` is for places without a bar."""
+        win = self._win
+        full, rest = divmod(x.shape[1], win)
+        blocks = x.new_empty((x.shape[0], win, full + (rest > 0)))
+        blocks[:, :, :full] = x[:, : full * win].unflatten(1, (full, win)).transpose(1, 2)
+        if rest:
+            blocks[:, :rest, -1] = x[:, -rest:]
+            blocks[:, rest:, -1] = fill
+        return blocks, blocks[:, :, :-1].flip(1)
+
+    def unfold(self, blocks: torch.Tensor, out: torch.Tensor) -> None:
+        """Blocks to the [asset, bar] of `out`."""
+        win = self._win
+        full, rest = divmod(out.shape[1], win)
+        out[:, : full * win].unflatten(1, (full, win)).copy_(blocks[:, :, :full].transpose(1, 2))
+        if rest:
+            out[:, -rest:] = blocks[:, :rest, -1]
 
 
-def _unfold(blocks: torch.Tensor, out: torch.Tensor) -> None:
-    """Blocks to the [asset, bar] of `out`."""
-    win = blocks.shape[1]
-    full, rest = divmod(out.shape[1], win)
-    out[:, : full * win].unflatten(1, (full, win)).copy_(blocks[:, :, :full].transpose(1, 2))
-    if rest:
-        out[:, -rest:] = blocks[:, :rest, -1]
+class _DateBlocks:
+    """
+    Blocks of `win` dates, the same ones for all assets. A halt leaves fewer bars in them, but a
+    tail is always the last `win` bars before its block. So the place where a window is cut only
+    depends on its own dates, also after a halt.
+
+    :param dates: [asset, bar], the number of the date of each bar
+    """
+
+    def __init__(self, win: int, dates: torch.Tensor):
+        assets, bars = dates.shape
+        block = torch.div(dates, win, rounding_mode="floor")
+        block = (block - block[:, :1]).long()
+        count = int(block[:, -1].max()) + 1
+        self._shape = assets, win, count
+        numbers = torch.arange(count + 1, device=dates.device).expand(assets, -1)
+        begins = torch.searchsorted(block, numbers.contiguous())
+        size = begins.diff(dim=1)
+
+        # The bars of a block are on its first places. Only the first block ends on its last place,
+        # then it's the tail of the next one, like all full blocks.
+        first_place = begins[:, :-1].clone()
+        first_place[:, 0] = size[:, 0] - win
+        place = torch.arange(bars, device=dates.device) - first_place.gather(1, block)
+        self._cells = place.mul_(count).add_(block)
+
+        # after a halt the tail goes back further than the block before
+        halted = (size[:, :-1] != win) & (size[:, 1:] > 0)
+        halted[:, :1] = False
+        asset, tail = halted.nonzero(as_tuple=True)
+        self._halted = asset, slice(None), tail
+        own = begins[asset, tail + 1][:, None] - 1 - torch.arange(win, device=dates.device)
+        self._own_bars = asset[:, None], own.masked_fill_(own < 0, bars)
+
+    def parts(self, x: torch.Tensor, fill: float | bool = np.nan) -> tuple:
+        head = x.new_full(self._shape, fill)
+        head.view(len(x), -1).scatter_(1, self._cells, x)
+        tail = head[:, :, :-1].flip(1)
+        if len(self._own_bars[0]) > 0:
+            padded = torch.nn.functional.pad(x, (0, 1), value=fill)
+            tail[self._halted] = padded[self._own_bars]
+        return head, tail
+
+    def unfold(self, blocks: torch.Tensor, out: torch.Tensor) -> None:
+        out.copy_(blocks.reshape(len(out), -1).gather(1, self._cells))
 
 
 def _join(head: torch.Tensor, tail: torch.Tensor, join: Callable) -> None:
@@ -553,57 +611,47 @@ def _join(head: torch.Tensor, tail: torch.Tensor, join: Callable) -> None:
     join(with_tail, tail, out=with_tail)
 
 
-def _sum_up(head: torch.Tensor, tail: torch.Tensor, inplace=False) -> tuple:
+def _sum_up(head: torch.Tensor, tail: torch.Tensor, inplace=False, dtype=torch.float64) -> tuple:
     """The sums of the windows, and the ones of the tails. `inplace` overwrites the parts."""
     if inplace:
         total, behind = head.cumsum_(1), tail.cumsum_(1)
     else:
-        total, behind = (part.cumsum(1, dtype=torch.float64) for part in (head, tail))
+        total, behind = (part.cumsum(1, dtype=dtype) for part in (head, tail))
     behind = behind[:, :-1].flip(1)
     _join(total, behind, torch.add)
     return total, behind
 
 
-def _parts(x: torch.Tensor, win: int) -> tuple:
-    """The heads and the tails of a series."""
-    blocks = _fold(x, win, np.nan)
-    return blocks, blocks[:, :, :-1].flip(1)
-
-
-def _find_late_blocks(missing: torch.Tensor, assets: int) -> list[tuple | None]:
+def _find_late_blocks(missing: list[tuple]) -> list[tuple | None]:
     """
     Which blocks start with missing bars, and have a value after them, while the block before has
     one too. The windows that end on those first bars are only a tail, none of the values after
     them is in it. The other windows of the block start from one of those, see `_Deviations`.
 
-    :return: the numbers of the assets and of the blocks, for every chunk of `assets` on its own.
-        None for a chunk without one. Only a gap inside a series makes a block late, so most have
-        none, and all chunks are found at once, because the program waits for the GPU here.
+    :param missing: the parts of the missing bars, for every chunk of assets
+    :return: the numbers of the assets and of the blocks, for every chunk on its own. None for a
+        chunk without one. Only a gap inside a series makes a block late, so most have none, and all
+        chunks are counted at once, because the program waits for the GPU here.
     """
-    empty = missing.all(1)
-    late = missing[:, 0, 1:] & ~empty[:, 1:] & ~empty[:, :-1]
-    asset, block = late.nonzero(as_tuple=True)
-    chunks = len(range(0, len(missing), assets))
-    if len(asset) == 0:
-        return [None] * chunks
-    sizes = torch.bincount(asset // assets, minlength=chunks).tolist()
-    pairs = zip((asset % assets).split(sizes), (block + 1).split(sizes))
-    return [pair if size > 0 else None for pair, size in zip(pairs, sizes)]
+    late = [head[:, 0, 1:] & ~head[:, :, 1:].all(1) & ~tail.all(1) for head, tail in missing]
+    found = []
+    for blocks, size in zip(late, torch.stack([blocks.sum() for blocks in late]).tolist()):
+        asset, block = blocks.nonzero(as_tuple=True) if size > 0 else (None, None)
+        found.append((asset, block + 1) if size > 0 else None)
+    return found
 
 
 class _Samples:
     """
     The valid bars of each window.
 
+    :param missing: the heads and the tails
     :param late: what `_find_late_blocks` returns
     """
 
-    def __init__(self, missing: torch.Tensor, late: tuple | None):
-        self.missing, self.tail_missing = missing, missing[:, :, :-1].flip(1)
-        count = (~missing).cumsum(1, dtype=torch.int32)
-        tail_count = count[:, -1:, :-1] - count[:, :-1, :-1]
-        count[:, :-1, 1:] += tail_count
-        self.count = count
+    def __init__(self, missing: tuple, late: tuple | None):
+        self.missing, self.tail_missing = missing
+        self.count, tail_count = _sum_up(*(~part for part in missing), dtype=torch.int32)
 
         self.has_late = late is not None
         if self.has_late:
@@ -765,16 +813,27 @@ def _block_corr(samples, x, y, min_count):
     return corr.masked_fill_(samples.count < min_count, np.nan) if min_count > 2 else corr
 
 
-def _run_in_blocks(statistic: Callable, series: list, win: int, out: torch.Tensor) -> None:
-    """`statistic` of all windows of the [asset, bar] series, without any adjustment."""
+def _run_in_blocks(
+    statistic: Callable, series: list, win: int, out: torch.Tensor, dates: torch.Tensor = None
+) -> None:
+    """
+    `statistic` of all windows of the [asset, bar] series, without any adjustment.
+
+    :param dates: see `_DateBlocks`, without them the blocks start on the first bar of each asset
+    """
     assets, bars = out.shape
-    # by the product like in the kernels, so a pair of inf and 0 is missing too
-    missing = _fold(torch.isnan(functools.reduce(torch.mul, series)), win, True)
     step = max(Rolling._block_bars // bars, 1)
-    for start, late in zip(range(0, assets, step), _find_late_blocks(missing, step)):
-        rows = slice(start, start + step)
-        samples = _Samples(missing[rows], late)
-        _unfold(statistic(samples, *(_parts(x[rows], win) for x in series)), out[rows])
+    chunks = [slice(start, start + step) for start in range(0, assets, step)]
+    if dates is None:
+        layouts = [_BarBlocks(win)] * len(chunks)
+    else:
+        layouts = [_DateBlocks(win, dates[rows]) for rows in chunks]
+    # by the product like in the kernels, so a pair of inf and 0 is missing too
+    gaps = torch.isnan(functools.reduce(torch.mul, series))
+    missing = [blocks.parts(gaps[rows], True) for blocks, rows in zip(layouts, chunks)]
+    for rows, blocks, parts, late in zip(chunks, layouts, missing, _find_late_blocks(missing)):
+        samples = _Samples(parts, late)
+        blocks.unfold(statistic(samples, *(blocks.parts(x[rows]) for x in series)), out[rows])
 
 
 def _find_events(scales: list[torch.Tensor]) -> tuple:
@@ -877,10 +936,19 @@ class Rolling:
         new_x = torch.cat((nan_stack, x), dim=1)
         return new_x.unfold(1, win, 1)
 
-    def __init__(self, x: torch.Tensor, win: int, _adjustment: torch.Tensor = None, fill=np.nan):
+    def __init__(
+        self,
+        x: torch.Tensor,
+        win: int,
+        _adjustment: torch.Tensor = None,
+        fill=np.nan,
+        dates: torch.Tensor = None,
+    ):
         """
         :param fill: value of the window before the first data. Note that nan is True for bool
             tensor.
+        :param dates: the number of the date of each bar of `x`, ascending. With them the statistics
+            of windows with the same values on the same dates are equal to the last bit.
         """
         # todo win should support negative value
         self.win = win
@@ -888,6 +956,7 @@ class Rolling:
         self._x = x
         self._multipliers = _adjustment
         self._fill = fill
+        self._dates = dates
         self._values = self._adjustments = self._adjustment_last = None
 
     # The windows are unfolded on the first use, the named statistics do without them.
@@ -932,6 +1001,8 @@ class Rolling:
         self._x = self._x.cpu()
         if self._multipliers is not None:
             self._multipliers = self._multipliers.cpu()
+        if self._dates is not None:
+            self._dates = self._dates.cpu()
         # not the windows, unfolded they would fill the memory
         self._values = self._adjustments = self._adjustment_last = None
         self.device = self._x.device
@@ -982,10 +1053,12 @@ class Rolling:
             multipliers = pad_2d(pad_2d(multipliers).flip(1)).flip(1).nan_to_num_(1)
         return x, multipliers
 
-    def _in_blocks(self, statistic: Callable, op: Callable, *others: Rolling, axis=2):
+    def _in_blocks(self, statistic: Callable, op: Callable, *others: Rolling, axis=2, rounds=True):
         """
         Runs `statistic` on the series in blocks. It has to give the same as `agg(op, *others)`,
         which does what can't be done in blocks.
+
+        :param rounds: False if the result is one of the values, whatever the order they are read in
         """
         assert all(r.win == self.win for r in others), "`others` must have same `win` with `self`"
         if axis not in (2, -1) or not all(r._is_series for r in (self, *others)):
@@ -1000,7 +1073,10 @@ class Rolling:
         if len(events[0]) > out.numel() // 4:
             return self.agg(op, *others)  # faster than a series for each of them
 
-        _run_in_blocks(statistic, [x for x, _ in series], win, out)
+        dates = None
+        if rounds and out.dtype == torch.float64:
+            dates = next((r._dates for r in (self, *others) if r._dates is not None), None)
+        _run_in_blocks(statistic, [x for x, _ in series], win, out, dates)
         if len(events[0]) > 0:
             _run_over_events(statistic, series, events, win, out)
         # without the sign of 0 / 0, see `sort_nan_last`, a factor can have a sort of its own
@@ -1122,13 +1198,13 @@ class Rolling:
         def statistic(samples, x):
             return _block_extreme(samples, x, torch.cummax, torch.maximum, -np.inf, min_count)
 
-        return self._in_blocks(statistic, op)
+        return self._in_blocks(statistic, op, rounds=False)
 
     def _lowest(self, op: Callable, min_count=1):
         def statistic(samples, x):
             return _block_extreme(samples, x, torch.cummin, torch.minimum, np.inf, min_count)
 
-        return self._in_blocks(statistic, op)
+        return self._in_blocks(statistic, op, rounds=False)
 
     def max(self):
         return self._highest(lambda x: x.max(dim=2)[0], min_count=self.win)
@@ -1187,4 +1263,5 @@ class Rolling:
             # in the type of the result, so it isn't rounded to float32 for a float64 series
             dtype = torch.promote_types(product.dtype, torch.result_type(scale, other_scale))
             scale = scale.to(dtype) * other_scale.to(dtype)
-        return Rolling(product, self.win, scale, self._fill * other._fill)
+        dates = self._dates if self._dates is not None else other._dates
+        return Rolling(product, self.win, scale, self._fill * other._fill, dates)

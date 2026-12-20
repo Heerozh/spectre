@@ -52,6 +52,17 @@ def make_multipliers(device, seed=0, share=0.04):
     return torch.tensor(multipliers, dtype=torch.float32, device=device)
 
 
+def make_dates(device, share=0.04):
+    """
+    The number of the date of each bar. Assets are listed on different ones, and `share` is how many
+    of the bars follow a halt.
+    """
+    rng = np.random.default_rng(200)
+    halts = np.where(rng.random((ASSETS, BARS)) < share, rng.integers(1, 45, (ASSETS, BARS)), 0)
+    dates = np.arange(BARS) + halts.cumsum(axis=1) + rng.integers(0, 40, (ASSETS, 1))
+    return torch.tensor(dates, dtype=torch.int32, device=device)
+
+
 def rolling_of(kind, win, dtype, device, adjusted=False, seed=0):
     multipliers = make_multipliers(device, seed) if adjusted else None
     return Rolling(make_panel(kind, dtype, device, seed), win, multipliers)
@@ -241,11 +252,13 @@ def test_statistics_of_two_series_are_the_same_as_agg(device, dtype, kind, win, 
     check(TWO_SERIES, x, y)
 
 
+@pytest.mark.parametrize("with_dates", [False, True])
 @pytest.mark.parametrize("bars", [1, 2])
-def test_shortest_series(device, bars):
+def test_shortest_series(device, bars, with_dates):
     x, y = (make_panel(kind, torch.float64, device)[:, 20 : 20 + bars] for kind in PANELS[:2])
-    check(ONE_SERIES, Rolling(x, 3))
-    check(TWO_SERIES, Rolling(x, 3), Rolling(y, 3))
+    dates = make_dates(device)[:, 20 : 20 + bars] if with_dates else None
+    check(ONE_SERIES, Rolling(x, 3, dates=dates))
+    check(TWO_SERIES, Rolling(x, 3, dates=dates), Rolling(y, 3, dates=dates))
 
 
 def test_window_of_one_bar(device):
@@ -331,7 +344,56 @@ def test_windows_of_a_filter(device):
     assert torch.equal(rolling.count(), torch.full(x.shape, 3.0, device=device))
 
 
+@pytest.mark.parametrize("win", WINDOWS)
+@pytest.mark.parametrize("kind", PANELS)
+def test_blocks_of_dates_are_the_same_as_agg(device, kind, win):
+    """With listings and halts, the blocks have fewer bars than `win`."""
+    dates = make_dates(device)
+    x, y = (
+        Rolling(
+            make_panel(kind, torch.float64, device, seed),
+            win,
+            make_multipliers(device, seed),
+            dates=dates,
+        )
+        for seed in (0, 1)
+    )
+    check(ONE_SERIES, x)
+    check(TWO_SERIES, x, y)
+
+
 # ------------------------------------ what `agg` can't show ------------------------------------
+
+
+@pytest.mark.parametrize("win", [2, 3, 5, 20, 45])
+@pytest.mark.parametrize("kind", ["plain", "gaps", "flat_gaps", "outlier"])
+def test_windows_of_the_same_dates_tie(device, kind, win):
+    """
+    A series with one value for a date, like the mean of the market. A rank would spread out what a
+    different order of the additions leaves in the last bit.
+    """
+    dates = make_dates(device, share=0.01).long()
+    x, y = (
+        make_panel(kind, torch.float64, device, seed)[16:36].view(-1)[: dates.max() + 1][dates]
+        for seed in (0, 1)
+    )
+    windows = Rolling.unfold(dates.double(), win, fill=-1).reshape(-1, win)
+    _, window = windows.unique(dim=0, return_inverse=True)
+    assert len(window) > 1.5 * window.max()
+
+    def assert_ties(result):
+        result = result.view(-1)
+        for reduce in ("amin", "amax"):
+            same = torch.zeros_like(result).scatter_reduce_(
+                0, window, result.nan_to_num(-9e99), reduce, include_self=False
+            )
+            assert torch.equal(same[window], result.nan_to_num(-9e99))
+
+    x, y = (Rolling(series, win, dates=dates) for series in (x, y))
+    for statistic, *_ in ONE_SERIES.values():
+        assert_ties(statistic(x))
+    for statistic, *_ in TWO_SERIES.values():
+        assert_ties(statistic(x, y))
 
 
 @pytest.mark.parametrize("value", [3, 0.1, 1 / 3, 1e15 / 7, -1e-7])
