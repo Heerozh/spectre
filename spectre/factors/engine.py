@@ -178,18 +178,10 @@ class FactorEngine:
         """From the layout of one group to the one of another."""
         return self.group_by_(self.revert_(data, group, name), to_group)
 
-    def finish_stream_(self) -> None:
-        """
-        Waits for the current stream. The streams of the factors only wait for each other, so this
-        has to follow anything else that they read.
-        """
-        if self._enable_stream and self._device.type == "cuda":
-            torch.cuda.current_stream().synchronize()
-
-    def mask_(self, factor: BaseFactor, stream: torch.cuda.Stream | None) -> ComputedMask:
+    def mask_(self, factor: BaseFactor) -> ComputedMask:
         """The result of a mask. The one of the filter is there before any factor is computed."""
         if factor is not self._filter:
-            return ComputedMask(self, factor.compute_(stream), factor.groupby)
+            return ComputedMask(self, factor.compute_(), factor.groupby)
         if self._kept_filter is None:
             raise ValueError(
                 "The filter needs itself: possible circular reference! "
@@ -227,7 +219,6 @@ class FactorEngine:
             rows = torch.zeros(len(dates), dtype=torch.bool, device=self._device)
             rows[: dates.searchsorted(self._first_complete_date + look_back)] = True
             self._incomplete_rows[key] = self._groups[group].split(rows)
-            self.finish_stream_()
         return self._incomplete_rows[key]
 
     # private:
@@ -342,24 +333,19 @@ class FactorEngine:
             self._last_loaded = [start, end, backwards]
         return True
 
-    def _run_stream(self) -> torch.cuda.Stream | None:
-        if self._device.type == "cuda" and self._enable_stream:
-            return torch.cuda.current_stream()
-        return None
-
     def _compute_and_revert(self, f: BaseFactor, name) -> torch.Tensor:
         """The values of the rows, only of the ones that the filter keeps."""
-        data = f.compute_(self._run_stream())
+        data = f.compute_()
         cells = None if self._kept_filter is None else self._kept_filter.cells(f.groupby)
         return self._groups[f.groupby].revert(data, name, cells)
 
     def _compute_filter(self, shifted: BaseFactor, key: tuple) -> KeptFilter:
         """`shifted` is the filter, or its delay. Masks use the filter itself, they are delayed
         with their factor."""
-        mask = self._filter.compute_(self._run_stream())
+        mask = self._filter.compute_()
         rows = self._groups[self._filter.groupby].revert(mask, "filter")
         if shifted is not self._filter:
-            rows = shifted.compute_(self._run_stream())
+            rows = shifted.compute_()
             rows = self._groups[shifted.groupby].revert(rows, "filter")
         selected = rows.nonzero()[:, 0]
         return KeptFilter(self, mask, self._filter.groupby, selected, key)
@@ -376,7 +362,6 @@ class FactorEngine:
         self._factors = {}
         self._filter = None
         self._device = torch.device("cpu")
-        self._enable_stream = False
         self._align_by_time = False
         self._timezone = "UTC"
         self._cache_hash = uuid.uuid4()
@@ -480,13 +465,8 @@ class FactorEngine:
     def remove_all_factors(self) -> None:
         self._factors = {}
 
-    def to_cuda(self, enable_stream=False, gpu_id=0) -> None:
-        """
-        Set enable_stream to True allows pipeline branches to calculation simultaneously.
-        However, this will lead to more VRAM usage and may affect performance.
-        """
+    def to_cuda(self, gpu_id=0) -> None:
         self._device = torch.device(f"cuda:{gpu_id}")
-        self._enable_stream = enable_stream
         self.empty_cache()
 
     def to_cpu(self) -> None:
@@ -624,7 +604,6 @@ class FactorEngine:
             if to_compute and filter_ is not self._filter:
                 # it's read by its delay, and for the masks
                 self._filter.pre_compute_(self, start, end)
-            self.finish_stream_()
 
             if to_compute:
                 self._kept_filter = self._compute_filter(filter_, key)
@@ -710,12 +689,6 @@ class FactorEngine:
             return results, index[first:]
         else:
             return results
-
-    def get_factors_raw_value(self):
-        stream = None
-        if self._device.type == "cuda":
-            stream = torch.cuda.current_stream()
-        return {c: f.compute_(stream) for c, f in self._factors.items()}
 
     def get_price_matrix(
         self,
