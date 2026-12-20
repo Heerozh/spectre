@@ -62,10 +62,11 @@ def test_groupby_bool_padding_is_false():
     assert groups.tolist() == [[True, True], [True, False]]
 
 
-def test_groupby_rejects_int():
+def test_groupby_rejects_int(capsys):
     groupby = parallel.ParallelGroupBy(torch.tensor([0, 0, 1]))
     with pytest.raises(ValueError, match="cannot be any type of int"):
         groupby.split(torch.tensor([1, 2, 3]))
+    assert capsys.readouterr().out == ""
 
 
 def test_groupby_revert_shape_mismatch():
@@ -391,6 +392,11 @@ def test_pad_2d_inf():
 
 
 # ------------------------------------ rank ------------------------------------
+
+
+def test_rankdata_rejects_an_unknown_method(device):
+    with pytest.raises(ValueError, match="'average', 'dense', 'ordinal'.*not 'min'"):
+        parallel.rankdata(tensor([[2, 1]], device), method="min")
 
 
 def test_rankdata_ties(device):

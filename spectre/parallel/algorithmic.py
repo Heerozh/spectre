@@ -62,7 +62,6 @@ class ParallelGroupBy:
         that is split again and again is kept this way, `lay_out` reads it from start to end.
         """
         if data.dtype in {torch.int8, torch.int16, torch.int32, torch.int64}:
-            print(data)
             raise ValueError("tensor cannot be any type of int, recommended to use float32")
         ret = data.new_empty(len(self._order) + 1)
         torch.index_select(data, 0, self._order, out=ret[:-1])
@@ -290,12 +289,16 @@ def pad_2d(data: torch.Tensor, including_inf=False, including_nan=True) -> torch
 def sort_nan_last(data: torch.Tensor, dim=1, stable=False):
     """
     `torch.sort`, with every NaN after the numbers. CUDA sorts a NaN with a sign before them if
-    there are more than 128 values, and 0 / 0 has one in float64, so a rank would count it.
+    there are more than 128 values, so a rank would count it. The NaN of an invalid operation, like
+    0 / 0 or inf - inf, has one in float64, and on a CPU also in float32, so a column can bring it.
     """
     return torch.sort(data.nan_to_num(np.nan, np.inf, -np.inf), dim=dim, stable=stable)
 
 
 def rankdata(data: torch.Tensor, dim=1, ascending=True, method="average", normalize=False):
+    methods = ("average", "dense", "ordinal")
+    if method not in methods:
+        raise ValueError(f"The `method` of a rank is one of {methods}, not {method!r}.")
     nans = torch.isnan(data)
     # Ascending sort of the negated data keeps NaNs last. A descending sort puts them first, and
     # a fill value to move them would tie with a real inf.

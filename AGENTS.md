@@ -209,7 +209,9 @@ rows into padded 2D tensors, using NaN or `False` for padding:
   in the last bit in float64, because their blocks start on other bars. So a statistic of one series
   for all assets, like a market mean, only ties in float32.
 - **Sort with `sort_nan_last`.** CUDA puts a NaN with a sign before all numbers if there are more
-  than 128 values, and 0 / 0 has a sign in float64. A test with a few assets doesn't show it.
+  than 128 values. The NaN of an invalid operation, like 0 / 0, has a sign in float64, and on a CPU
+  also in float32, so a column made by numpy or pandas can bring it. A test with a few assets
+  doesn't show it.
 - **Filters are not masks.** `engine.set_filter` only drops output rows after everything is
   computed, so `close.rank()` still ranks all assets. Pass `mask=` to NaN-fill inputs instead. The
   string mask `'universe'` resolves to the engine's filter. `StaticAssets` is the exception: it
