@@ -62,8 +62,26 @@ class SlippageModel(CommissionModel):
 
 
 class DailyCurbModel:
-    def __init__(self, percentage: float):
+    def __init__(self, percentage: float, tick: float | None = 0.01):
+        """
+        Price limits of a day, around the last close net of dividends and splits. As on the
+        exchanges of China, a buy fails at the upper limit and a sale at the lower one, while the
+        other side still trades there.
+        :param percentage: how far a price may move from the last close, 0.1 for 10%.
+        :param tick: the limit prices are rounded half up to it, as the exchanges do. A limit
+                     that was rounded down is less than `percentage` away from the last close.
+                     None compares the change of the price with `percentage` instead.
+        """
         self.percentage = percentage
+        self.tick = tick
+
+    def limits(self, last_close: float):
+        """The lowest and the highest price of the day."""
+        low, high = last_close * (1 - self.percentage), last_close * (1 + self.percentage)
+        if self.tick:
+            # the small term keeps a half that binary floats store below .5 from rounding down
+            low, high = (np.floor(x / self.tick + 0.5 + 1e-9) * self.tick for x in (low, high))
+        return low, high
 
     def calculate(
         self,
@@ -79,7 +97,7 @@ class DailyCurbModel:
         """
         :param asset: asset
         :param current_price: current price
-        :param shares: trading quantity
+        :param shares: trading quantity, positive to buy and negative to sell
         :param current_high: current bar high price, may be lookahead biased.
         :param current_low: current bar low price, may be lookahead biased.
         :param last_close: previous day close price
@@ -89,10 +107,17 @@ class DailyCurbModel:
         """
         last_close = (round(last_close, 2) - last_div) * last_sp
         last_close = round(last_close, 2)
-        if abs(current_price / last_close - 1) >= self.percentage:
-            return None, 0
+        if self.tick:
+            # a price within half a tick of a limit is that limit
+            low, high = self.limits(last_close)
+            half = self.tick / 2
+            at_high, at_low = current_price > high - half, current_price < low + half
         else:
-            return current_price, shares
+            change = current_price / last_close - 1
+            at_high, at_low = change >= self.percentage, change <= -self.percentage
+        if (shares > 0 and at_high) or (shares < 0 and at_low):
+            return None, 0
+        return current_price, shares
 
 
 class BaseBlotter:
@@ -288,7 +313,8 @@ class SimulationBlotter(BaseBlotter, EventReceiver):
     def __init__(self, dataloader, capital_base=100000, daily_curb=None, start=None, ohlcv=None):
         """
         :param dataloader: dataloader for get prices
-        :param daily_curb: How many fluctuations to prohibit trading, in return.
+        :param daily_curb: The price limit of a day as a share of the last close, or a
+                           DailyCurbModel. Buys fail at the upper limit, sales at the lower one.
         :param ohlcv: If None, blotter uses dataloader.ohlcv.
         """
         super().__init__()

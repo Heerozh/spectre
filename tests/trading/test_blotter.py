@@ -88,10 +88,39 @@ def test_slippage_model():
 
 def test_daily_curb_model():
     model = trading.DailyCurbModel(0.1)
-    # last close is adjusted by dividend and split: (100 - 1) * 0.5
+    # last close is adjusted by dividend and split: (100 - 1) * 0.5, limits of 44.55 to 54.45
+    assert model.limits(49.5) == pytest.approx((44.55, 54.45))
     assert model.calculate("AAPL", 54.4, 10, 0, 0, 100, 1, 0.5) == (54.4, 10)
     assert model.calculate("AAPL", 54.45, 10, 0, 0, 100, 1, 0.5) == (None, 0)
-    assert model.calculate("AAPL", 44.55, 10, 0, 0, 100, 1, 0.5) == (None, 0)
+    assert model.calculate("AAPL", 44.55, -10, 0, 0, 100, 1, 0.5) == (None, 0)
+    # the other side still trades at a limit
+    assert model.calculate("AAPL", 54.45, -10, 0, 0, 100, 1, 0.5) == (54.45, -10)
+    assert model.calculate("AAPL", 44.55, 10, 0, 0, 100, 1, 0.5) == (44.55, 10)
+    # without a tick only the change counts, and the limit 11.04 is not 10% above 10.04
+    unrounded = trading.DailyCurbModel(0.1, tick=None)
+    assert unrounded.calculate("A", 11.04, 100, 0, 0, 10.04, 0, 1) == (11.04, 100)
+    assert unrounded.calculate("A", 11.06, 100, 0, 0, 10.05, 0, 1) == (None, 0)
+    assert unrounded.calculate("A", 11.06, -100, 0, 0, 10.05, 0, 1) == (11.06, -100)
+
+
+@pytest.mark.parametrize(
+    "last_close, high, low",
+    [
+        # 11.044 and 9.036 round to limits less than 10% away from the last close
+        (10.04, 11.04, 9.04),
+        # 11.055 and 9.045 round up
+        (10.05, 11.06, 9.05),
+    ],
+)
+def test_daily_curb_of_rounded_limits(last_close, high, low):
+    model = trading.DailyCurbModel(0.1)
+    assert model.limits(last_close) == pytest.approx((low, high))
+    for price in (high, np.float32(high)):
+        assert model.calculate("A", price, 100, 0, 0, last_close, 0, 1) == (None, 0)
+        assert model.calculate("A", price - 0.01, 100, 0, 0, last_close, 0, 1)[1] == 100
+    for price in (low, np.float32(low)):
+        assert model.calculate("A", price, -100, 0, 0, last_close, 0, 1) == (None, 0)
+        assert model.calculate("A", price + 0.01, -100, 0, 0, last_close, 0, 1)[1] == -100
 
 
 # ------------------------------------ simulation blotter ------------------------------------
